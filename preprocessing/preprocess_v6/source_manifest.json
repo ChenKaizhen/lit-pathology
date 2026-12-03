@@ -1,0 +1,14 @@
+{
+  "source": "current preprocess_v5 snapshot",
+  "unchanged_modules": {
+    "volume_io.py": "1112af080bb830f3089f56fe4ee058e1e74567b70ced72a50dc0b66cf35788e5",
+    "io_utils.py": "f3e2b4b6c0b4b1d4d2d52429d2cdd85d374697a8f7c0185199b49dce170fcda9",
+    "seam.py": "8c8d24314467e2ecfdb487cdb1f79b94105444e24cb1597fae5ce4c3cbf06300",
+    "foreground.py": "8e32abcddf754bee9bcc5cebfd5e12e875f70b100adff64435335c5268e461e6",
+    "background.py": "1b8461dff58ecbc6aebf3376d046fa70ddfb56be5c05ae52d668adbc79b1b8f9",
+    "contour_gain.py": "84977182495ad7027b608c6d2a61c3cd48cbfdc0fd330686ebbacb713ffc3207",
+    "normalize_he.py": "a44f3a95bc3cf930652e0c9a073851ee13532dbb333509377f0e9a38210aaca0"
+  },
+  "local_run": "outputs/20261203/v6_check/run_20261203_143156_038101",
+  "scope": "18453S Z210 plus reference 21592F Z150/Z218/Z240; no other patient run"
+}

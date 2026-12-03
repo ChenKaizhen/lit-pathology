@@ -1,0 +1,91 @@
+{
+  "input_path": "E:\\3D_pathology\\raw\\21592\\F\\26BX21592F_2nd_1-1_520_638_5um_1\\26BX21592F_2nd_1-1_520_638_5um_StitchResult_1\\multiview_0",
+  "stride": 4,
+  "decision": {
+    "enabled": true,
+    "vertices": [
+      [
+        95.77272727272748,
+        465.7125000000001
+      ],
+      [
+        1304.0539772727273,
+        495.4000000000001
+      ]
+    ],
+    "metadata": {
+      "geometry": {
+        "method": "single_straight_global_v1",
+        "user_vertices": [
+          [
+            95.77272727272748,
+            465.7125000000001
+          ],
+          [
+            1304.0539772727273,
+            495.4000000000001
+          ]
+        ],
+        "refined_points": [
+          [
+            95.7727272727277,
+            465.7125000000001
+          ],
+          [
+            1304.053977272727,
+            495.4000000000001
+          ]
+        ],
+        "fitted_line_preview": [
+          [
+            95.7727272727277,
+            465.7125000000001
+          ],
+          [
+            1304.053977272727,
+            495.4000000000001
+          ]
+        ],
+        "center_preview": [
+          699.9133522727274,
+          480.5562500000001
+        ],
+        "direction": [
+          0.9996982935414422,
+          0.02456261163492487
+        ],
+        "normal": [
+          -0.02456261163492487,
+          0.9996982935414422
+        ],
+        "max_user_vertex_distance_um": 9.585221505403751e-15,
+        "explanation": "Straight line fitted only to user vertices; no image-based refinement. Gain line extends to image edges."
+      },
+      "channels": [
+        {
+          "medians": [
+            114.0,
+            131.0
+          ],
+          "gain": 1.1491228070175439,
+          "dark_sign": -1
+        },
+        {
+          "medians": [
+            501.0,
+            723.0
+          ],
+          "gain": 1.4431137724550898,
+          "dark_sign": -1
+        }
+      ],
+      "band_um": [
+        100.0,
+        400.0
+      ],
+      "ramp_um": 300.0,
+      "max_gain": 1.5,
+      "sampling": "finite positive pixels in seam-side bands; anatomical differences can bias gain"
+    }
+  }
+}
