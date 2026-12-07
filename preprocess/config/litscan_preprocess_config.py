@@ -31,6 +31,7 @@ class BackgroundConfig:
     min_bg_pixels: int = 32
     clip: bool = True
     strip_rows: int = 192
+    enabled: bool = True
 
 @dataclass
 class C1HazeConfig:
@@ -66,6 +67,7 @@ class ContourGainConfig:
     max_gain: float = 2.0
     outside_taper_um: float = 40.0
     strip_rows: int = 192
+    enabled: bool = True
 
 @dataclass
 class DomainAlignConfig:

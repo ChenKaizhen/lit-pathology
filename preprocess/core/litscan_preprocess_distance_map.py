@@ -142,6 +142,16 @@ def _smooth_in_region(field, region_mask, sigma_px):
 
 def correct_contour_gain_pair(pair, pixel_um, cfg=None, **kwargs):
     cfg = cfg or ContourGainConfig()
+    if not cfg.enabled:
+        geometry = region_geometry(pair, pixel_um, cfg)
+        labels = geometry['labels']
+        artifacts = dict(labels=labels, distance_um=geometry['distance_um'],
+                         gains=[np.ones(labels.shape, np.float32) for _ in (0, 1)],
+                         segment_map=np.full(labels.shape, -1, np.int32),
+                         stride=geometry['stride'], foreground=geometry['foreground'],
+                         spacing_um=geometry['spacing_um'])
+        return [pair[0], pair[1]], artifacts, dict(enabled=False, reason='disabled',
+                                                    region_count=int(labels.max()), profiles=[], segments=[])
     if cfg.bin_width_um <= 0 or cfg.profile_smooth_um < 0 or not 0 <= cfg.strength <= 1:
         raise ValueError('Invalid distance bin, smoothing, or strength')
     if not (0 < cfg.min_gain <= 1 <= cfg.max_gain) or not 0 <= cfg.dim_strength <= 1:

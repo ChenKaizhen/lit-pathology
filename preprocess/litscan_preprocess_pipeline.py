@@ -37,7 +37,7 @@ class LayerSession:
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         self.stride = max(1, int(np.ceil(max(volume.shape_yx)/1200)))
-        self.pair = [volume.read(z,c) for c in (0,1)]
+        self.pair = list(volume.read_pair(z))
         self.previews, self.paths = {}, {}
         self.details = dict(z=int(z), input_path=str(volume.path), pixel_um=volume.pixel_um,
                             config=self.cfg.to_dict(), scope='single_layer_inspection_not_full_stack')
@@ -145,7 +145,7 @@ def prepare_layer(session, on_stage=None):
     return session
 
 
-def process_record(record,decision,out,cfg,reference,z=None,selection_from=None):
+def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,*,destination=None,layer_selector=None):
     volume=StitchedVolume(record['input_path'])
     selection=None
     if z is None and selection_from:
@@ -155,8 +155,11 @@ def process_record(record,decision,out,cfg,reference,z=None,selection_from=None)
             if path.exists():
                 selection=json.loads(path.read_text(encoding='utf-8')); z=selection['selected_z']; break
         if z is None: raise FileNotFoundError('Requested previous Z selection is missing: '+record['stack_id'])
-    if z is None: z,selection=select_layer(volume,cfg)
-    destination=out/str(record['patient'])/record['stack_id']
+    if z is None:
+        selector = select_layer if layer_selector is None else layer_selector
+        z, selection = selector(volume, cfg)
+    if destination is None:
+        destination=out/str(record['patient'])/record['stack_id']
     destination.mkdir(parents=True)
     dump_json(destination/'selection.json',selection or dict(selected_z=z,rule='explicit Z'))
     session=LayerSession(volume,z,decision,destination,cfg)
@@ -169,6 +172,49 @@ def process_record(record,decision,out,cfg,reference,z=None,selection_from=None)
                c1_source_peak=session.profile['channels'][1]['anchor'],c1_reference_peak=reference['channels'][1]['anchor'])
     del session; gc.collect()
     return row
+
+def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, reference_z,
+              decision_for, *, z=None, selection_from=None, flat_output=False, plan_metadata=None,
+              layer_selector=None):
+    def prepare_reference_layer(volume, z, decision, destination, cfg):
+        return prepare_layer(LayerSession(volume, z, decision, destination, cfg))
+
+    reference = ensure_reference(ref_input, ref_decision, reference_root, cfg,
+                                 z_indices=reference_z, prepare_layer=prepare_reference_layer)
+    plan = dict(records=records, config=cfg.to_dict(), reference=reference['reference_file'])
+    if plan_metadata is not None:
+        plan.update(plan_metadata)
+    dump_json(out / 'plan.json', plan)
+    rows = []
+    fields = ['stack_id', 'patient', 'z', 'status', 'png', 'error', 'c0_scale', 'c1_scale',
+              'c1_source_peak', 'c1_reference_peak']
+    record_fields = ('id', 'region_id', 'input_path', 'seam_info_path') if flat_output else ()
+    if flat_output:
+        fields.extend((*record_fields, 'output_dir'))
+    for record in records:
+        destination = out / record['stack_id'] if flat_output else None
+        try:
+            decision = decision_for(record) if cfg.seam.enabled else None
+            row = process_record(record, decision, out, cfg, reference, z, selection_from,
+                                 destination=destination, layer_selector=layer_selector)
+        except Exception as error:
+            traceback.print_exc()
+            row = dict(stack_id=record['stack_id'], patient=record['patient'], status='ERROR', error=str(error))
+            error_path = destination / 'error.json' if destination is not None else out / (record['stack_id'] + '_error.json')
+            dump_json(error_path, dict(error=str(error), traceback=traceback.format_exc()))
+        if destination is not None:
+            row.update({name: record[name] for name in record_fields}, output_dir=str(destination))
+        rows.append(row)
+        with (out / 'summary.csv').open('w', newline='', encoding='utf-8') as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        gc.collect()
+    print('RESULTS:', out, flush=True)
+    print('COMPLETE:', sum(row['status'] == 'COMPLETE' for row in rows),
+          'ERROR:', sum(row['status'] == 'ERROR' for row in rows))
+    if any(row['status'] == 'ERROR' for row in rows):
+        raise SystemExit(1)
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
@@ -186,46 +232,40 @@ def main(argv=None):
     parser.add_argument('--input',help='Optional local single-stack run instead of workstation inventory')
     parser.add_argument('--seam-decision',help='Saved decision for --input')
     parser.add_argument('--z',type=int,help='Explicit Z; otherwise choose an informative central candidate')
+    parser.add_argument('--no-seam', action='store_true', help='Skip seam correction')
+    parser.add_argument('--no-background', action='store_true', help='Skip smooth background subtraction')
+    parser.add_argument('--no-contour-gain', action='store_true', help='Skip contour gain correction')
+    parser.add_argument('--no-c1-haze', action='store_true', help='Skip C1 rolling-ball haze subtraction')
     args=parser.parse_args(argv); cfg=PipelineConfig()
+    if args.no_seam: cfg.seam.enabled = False
+    if args.no_background: cfg.background.enabled = False
+    if args.no_contour_gain: cfg.contour_gain.enabled = False
+    if args.no_c1_haze: cfg.c1_haze.enabled = False
     out=new_run(args.output,'run')
     if args.input:
-        if not args.seam_decision or not args.reference_input or not args.reference_seam:
-            parser.error('--input requires --seam-decision, --reference-input, --reference-seam')
+        if not args.reference_input:
+            parser.error('--input requires --reference-input')
+        if cfg.seam.enabled and (not args.seam_decision or not args.reference_seam):
+            parser.error('--input requires --seam-decision and --reference-seam when seam correction is enabled')
         records=[dict(stack_id='18453__S__local',patient='18453',input_path=args.input)]
-        ref_input=args.reference_input; ref_decision=load_seam_decision(args.reference_seam)
+        ref_input=args.reference_input
+        ref_decision=load_seam_decision(args.reference_seam) if cfg.seam.enabled else None
     else:
         all_records=read_inventory(args.inventory_roots,PATIENTS)
         ref_record=next((r for r in all_records if r['stack_id']=='21592__F__2b21f83d41'),None)
         if ref_record is None: raise ValueError('Reference 21592F is missing from the inventories')
         ref_input=args.reference_input or ref_record['input_path']
-        ref_decision=load_seam_decision(args.reference_seam) if args.reference_seam else find_decision(ref_record,args.seam_roots)[1]
+        ref_decision=(load_seam_decision(args.reference_seam) if args.reference_seam else find_decision(ref_record,args.seam_roots)[1]) if cfg.seam.enabled else None
         records=[r for r in all_records if str(r['patient']) in args.patients and (not args.stack_id or r['stack_id']==args.stack_id)]
         if not records: raise ValueError('No matching target stacks')
         root=Path(args.raw_root).resolve()
         for record in records:
             if not Path(record['input_path']).resolve().is_relative_to(root):
                 raise ValueError('Inventory raw input is outside --raw-root: '+record['input_path'])
-    def prepare_reference_layer(volume, z, decision, destination, cfg):
-        return prepare_layer(LayerSession(volume, z, decision, destination, cfg))
+    def decision_for(record):
+        return load_seam_decision(args.seam_decision) if args.input else find_decision(record,args.seam_roots)[1]
 
-    reference=ensure_reference(ref_input,ref_decision,Path(args.output)/'reference',cfg,
-                               z_indices=args.reference_z, prepare_layer=prepare_reference_layer)
-    dump_json(out/'plan.json',dict(records=records,config=cfg.to_dict(),reference=reference['reference_file']))
-    rows=[]
-    fields=['stack_id','patient','z','status','png','error','c0_scale','c1_scale','c1_source_peak','c1_reference_peak']
-    for record in records:
-        try:
-            decision=load_seam_decision(args.seam_decision) if args.input else find_decision(record,args.seam_roots)[1]
-            rows.append(process_record(record,decision,out,cfg,reference,args.z,args.selection_from))
-        except Exception as error:
-            traceback.print_exc()
-            rows.append(dict(stack_id=record['stack_id'],patient=record['patient'],status='ERROR',error=str(error)))
-            dump_json(out/(record['stack_id']+'_error.json'),dict(error=str(error),traceback=traceback.format_exc()))
-        with (out/'summary.csv').open('w',newline='',encoding='utf-8') as f:
-            writer=csv.DictWriter(f,fieldnames=fields); writer.writeheader(); writer.writerows(rows)
-        gc.collect()
-    print('RESULTS:',out,flush=True)
-    print('COMPLETE:',sum(r['status']=='COMPLETE' for r in rows),'ERROR:',sum(r['status']=='ERROR' for r in rows))
-    if any(r['status']=='ERROR' for r in rows): raise SystemExit(1)
+    run_batch(records, out, cfg, Path(args.output) / 'reference', ref_input, ref_decision,
+              args.reference_z, decision_for, z=args.z, selection_from=args.selection_from)
 
 if __name__=='__main__': main()

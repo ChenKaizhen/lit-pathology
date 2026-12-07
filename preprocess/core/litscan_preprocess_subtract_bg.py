@@ -209,6 +209,9 @@ def subtract_smooth_surface(
     return (out, details, art) if return_artifacts else (out, details)
 
 def subtract_background_pair(pair, pixel_um, cfg=None):
+    cfg = cfg or BackgroundConfig()
+    if not cfg.enabled:
+        return [pair[0], pair[1]], [dict(enabled=False, reason='disabled') for _ in pair]
     results = [subtract_smooth_surface(image, pixel_um, cfg=cfg) for image in pair]
     return [r[0] for r in results], [r[1] for r in results]
 
@@ -294,7 +297,7 @@ def subtract_c1_haze_pair(pair, pixel_um: float, cfg: C1HazeConfig | None = None
     """Remove interior diffuse nuclear haze on C1 only (after distance gain); C0 is untouched."""
     cfg = cfg or C1HazeConfig()
     if not cfg.enabled:
-        return [pair[0], pair[1]], dict(enabled=False, channel=1)
+        return [pair[0], pair[1]], dict(enabled=False, reason='disabled', channel=1)
     c1_out, details = subtract_rolling_ball(
         pair[1],
         pixel_um,

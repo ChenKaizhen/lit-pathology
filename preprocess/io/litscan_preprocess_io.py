@@ -12,6 +12,8 @@ from typing import Any
 import numpy as np
 import tifffile
 
+from common.data.litscan_tiff_pages import iter_tiff_pages
+
 from ..core.litscan_preprocess_foreground import region_geometry
 
 CHANNELS = {"cytoplasm": 0, "nucleus": 1}
@@ -82,17 +84,32 @@ class StitchedVolume:
             self.files = (self.path,)
         else:
             groups = []
+            single_files = []
             for candidate in self.path.glob(pattern):
+                if candidate.suffix.lower() not in {".tif", ".tiff"} or not candidate.is_file():
+                    continue
                 match = re.fullmatch(r"(.*)_p_(\d+)_g_(\d+)", candidate.stem, re.IGNORECASE)
-                if candidate.suffix.lower() in {".tif", ".tiff"} and match and int(match[2]) == 0:
+                if match and int(match[2]) == 0:
                     groups.append((int(match[3]), match[1], candidate))
-            if not groups:
-                raise FileNotFoundError(f"No p_0 group TIFFs matched {self.path / pattern}")
-            if len({item[1] for item in groups}) != 1 or len({item[0] for item in groups}) != len(groups):
-                raise ValueError("Select exactly one p_0 acquisition using the configured path/pattern.")
-            ordered = sorted(groups)
-            self.group_ids = tuple(item[0] for item in ordered)
-            self.files = tuple(item[2] for item in ordered)
+                elif re.fullmatch(r".+_p_\d+", candidate.stem, re.IGNORECASE):
+                    single_files.append(candidate)
+            if groups and single_files:
+                raise ValueError(f"Mixed grouped and single-file TIFFs in {self.path}; select one acquisition.")
+            if groups:
+                if len({item[1] for item in groups}) != 1 or len({item[0] for item in groups}) != len(groups):
+                    raise ValueError("Select exactly one p_0 acquisition using the configured path/pattern.")
+                ordered = sorted(groups)
+                self.group_ids = tuple(item[0] for item in ordered)
+                self.files = tuple(item[2] for item in ordered)
+            elif len(single_files) == 1:
+                self.group_ids = (None,)
+                self.files = (single_files[0],)
+            elif single_files:
+                raise ValueError(f"Multiple single-file TIFFs in {self.path}; pass a specific TIFF path.")
+            else:
+                raise FileNotFoundError(
+                    f"No TIFFs named *_p_0_g_<number> or *_p_<number> matched {self.path / pattern}"
+                )
 
         page_counts: list[int] = []
         declarations: list[set[tuple[str, int]]] = []
@@ -197,12 +214,17 @@ class StitchedVolume:
         group, page = self.locate(z, channel)
         with tifffile.TiffFile(self.files[group]) as tf:
             image = tf.pages[page].asarray()
+        return self._validate_page(image, z, channel)
+
+    def _validate_page(self, image: np.ndarray, z: int, channel: int) -> np.ndarray:
         if tuple(image.shape) != self.shape_yx:
             raise ValueError(f"Unexpected page shape at Z={z}, C{channel}: {image.shape}.")
         return image
 
     def read_pair(self, z: int) -> tuple[np.ndarray, np.ndarray]:
-        return self.read(z, 0), self.read(z, 1)
+        locations = (self.locate(z, 0), self.locate(z, 1))
+        images = dict(iter_tiff_pages((self.files[group], page) for group, page in locations))
+        return self._validate_page(images[0], z, 0), self._validate_page(images[1], z, 1)
 
     def summary(self) -> dict[str, Any]:
         return {

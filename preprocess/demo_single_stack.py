@@ -63,15 +63,23 @@ def write_fixture(folder):
 	return target, reference, decision
 
 
-def run_single_stack(target, reference, seam_decision, reference_seam, output, *, z=None, reference_z=None):
+def run_single_stack(target, reference, seam_decision, reference_seam, output, *, z=None, reference_z=None,
+					 no_seam=False, no_background=False, no_contour_gain=False, no_c1_haze=False):
 	matplotlib.use('Agg')
 	from .litscan_preprocess_pipeline import main as run_pipeline
 
 	arguments = [
-		'--input', str(target), '--seam-decision', str(seam_decision),
-		'--reference-input', str(reference), '--reference-seam', str(reference_seam),
+		'--input', str(target), '--reference-input', str(reference),
 		'--output', str(output),
 	]
+	if seam_decision is not None:
+		arguments.extend(('--seam-decision', str(seam_decision)))
+	if reference_seam is not None:
+		arguments.extend(('--reference-seam', str(reference_seam)))
+	for disabled, option in ((no_seam, '--no-seam'), (no_background, '--no-background'),
+							 (no_contour_gain, '--no-contour-gain'), (no_c1_haze, '--no-c1-haze')):
+		if disabled:
+			arguments.append(option)
 	if z is not None:
 		arguments.extend(('--z', str(z)))
 	if reference_z is not None:
@@ -93,6 +101,10 @@ def main(argv=None):
 	parser.add_argument('--z', type=int, help='Zero-based target Z (default: automatic selection)')
 	parser.add_argument('--reference-z', nargs='+', type=int, default=(50, 73, 80), help='Zero-based reference Z indices (default: 150 218 240)')
 	parser.add_argument('--output', type=Path, default=OUTPUT_PATH, help='Output root for real data, or parent folder for synthetic demos')
+	parser.add_argument('--no-seam', action='store_true', help='Skip seam correction')
+	parser.add_argument('--no-background', action='store_true', help='Skip smooth background subtraction')
+	parser.add_argument('--no-contour-gain', action='store_true', help='Skip contour gain correction')
+	parser.add_argument('--no-c1-haze', action='store_true', help='Skip C1 rolling-ball haze subtraction')
 	args = parser.parse_args(argv)
 	inputs = {
 		'--input': args.input,
@@ -100,6 +112,9 @@ def main(argv=None):
 		'--reference-input': args.reference_input,
 		'--reference-seam': args.reference_seam,
 	}
+	if args.no_seam:
+		inputs.pop('--seam-decision')
+		inputs.pop('--reference-seam')
 	if any(path is not None for path in inputs.values()):
 		missing = [option for option, path in inputs.items() if path is None]
 		if missing:
@@ -110,7 +125,9 @@ def main(argv=None):
 				parser.error(f'{option} not found: {path}')
 		output = args.output or Path(mkdtemp(prefix='litscan_stack_'))
 		run_single_stack(args.input, args.reference_input, args.seam_decision, args.reference_seam,
-						 output, z=args.z, reference_z=args.reference_z)
+						 output, z=args.z, reference_z=args.reference_z, no_seam=args.no_seam,
+						 no_background=args.no_background, no_contour_gain=args.no_contour_gain,
+						 no_c1_haze=args.no_c1_haze)
 		return
 	if args.z is not None or args.reference_z is not None:
 		parser.error('--z and --reference-z require local stack inputs')
