@@ -10,7 +10,7 @@ Install NumPy, SciPy, scikit-image, tifffile and Matplotlib, then run from the
 repository root:
 
 ```powershell
-python -m preprocess.demo
+python -m preprocess.demo_single_stack
 ```
 
 The demo writes synthetic TIFF inputs, seam metadata, three reference layers
@@ -34,6 +34,16 @@ The P95 comparison in the summary is a preview, not the exported H&E.
 Reference cache keys do not hash TIFF contents; clear the corresponding new
 cache or use another output root if the reference TIFF changes in place.
 
+Background subtraction and C1 haze removal are separate in-memory operations:
+`preprocess.core.litscan_preprocess_subtract_bg` handles both-channel smooth
+background subtraction, while `preprocess.core.litscan_preprocess_rollingball`
+handles C1 rolling-ball haze removal. The old background module continues to
+export `estimate_rolling_ball`, `subtract_rolling_ball`, and
+`subtract_c1_haze_pair` for compatibility. Both operations share coarse-grid
+utilities in `preprocess.core.litscan_preprocess_background_utils`. Reference
+keys track all three modules; this refactoring may cause a one-time reference
+rebuild without deleting existing caches.
+
 ### Optional corrections
 
 All corrections are enabled by default. The workstation pipeline and
@@ -43,7 +53,7 @@ All corrections are enabled by default. The workstation pipeline and
 | --- | --- |
 | `--no-seam` | Seam correction |
 | `--no-background` | Smooth background subtraction for both channels |
-| `--no-contour-gain` | Contour-distance gain correction |
+| `--no-contour-gain` | The selected intensity correction (`contour` or `e6`) |
 | `--no-c1-haze` | C1 rolling-ball haze subtraction |
 
 For example, to process a single stack without seam or background correction:
@@ -61,6 +71,39 @@ Reference and target use the same switches, and each configuration has a
 separate reference cache. Background left in the image may change foreground
 sampling or make C1 peak fitting fail; review outputs for each configuration.
 
+### E6 local histogram correction
+
+Use `--correction-method e6` on the workstation or single-stack command to
+replace contour-distance gain with CPU E6 local histogram mapping. The default
+is `contour`. Both modes keep the existing order: seam correction, smooth
+background subtraction, intensity correction, then C1 haze subtraction.
+`03_distance` remains the stage filename; `run.json` records the E6 method
+and per-channel fitting or skip details. The reference is computed with the
+same method and cached separately; its key tracks the E6 code and parameters.
+
+To try the contour foreground detection rules on E6's working image, add
+`--e6-foreground-method contour_rules` to a single-stack command. The default
+`original` preserves the prior E6 detector. The contour rules use `tight=True`
+and zero detection offset, including when background subtraction is disabled;
+E6 still estimates its own background and noise for mapping. E6 uses pooled
+images, so this is not the same mask as the contour method's sampled image.
+Inspect weak tissue and compare results before changing the default.
+
+E6 works on finite, nonnegative planes. It passes through empty, constant or
+insufficient-foreground channels. This does not bypass later requirements for
+shared positive samples and a supported C1 peak. E6 fits the two channels
+independently, so compare C1/C0 ratios, tissue contrast and pseudo-H&E against
+`contour` before adopting it. This is not a reproduction of the full-volume
+workstation pipeline, which applies E6 before its background subtraction.
+
+The JSON batch command also supports `correction_method: "e6_v1"` as a
+separate alternative to `contour` and `e6`. It independently fits both
+channels using the same E6 configuration and foreground selector. The v1
+channel function preserves its input dtype and applies integer highlight
+protection; saved stage TIFFs are still float32. The reference and targets use
+the same method and a separate reference cache. As with E6, inspect tissue
+contrast, noise and C1/C0 ratios before adopting it.
+
 ## JSON batch processing
 
 From the repository root, pass the zero-based Z indices confirmed for the
@@ -77,7 +120,11 @@ python -m preprocess.demo_batch_stack --reference-z 50 73 80
 	against the JSON directory. Absolute data and decision paths are normalized.
 - `base_params`: one object in an array, with integer `0` or `1` for
 	`stitch_seam_enable`, `subtract_background_enable`, `contour_gain_enable`
-	and `c1_haze_enable`. These switches apply to both reference and targets.
+	and `c1_haze_enable`. The optional `correction_method` is `contour` (default),
+	`e6` or `e6_v1`; `contour_gain_enable` enables or disables the selected method.
+	Set `e6_foreground_method` to `contour_rules` to use the alternate E6
+	foreground detector, or omit it for the default `original`.
+	These settings apply to both reference and targets.
 - `references_info`: an array containing exactly one shared reference record.
 - `process_stack_info`: a non-empty array of target records, processed in order.
 

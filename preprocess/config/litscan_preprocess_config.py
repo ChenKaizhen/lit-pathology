@@ -70,6 +70,18 @@ class ContourGainConfig:
     enabled: bool = True
 
 @dataclass
+class E6Config:
+    working_size: int = 512
+    scale: float = 0.045
+    bins: int = 128
+    min_gain: float = 0.04
+    max_gain: float = 8.0
+    log_output_span: float = 1.4
+    output_gain: float = 1.0
+    strip_rows: int = 192
+    foreground_method: str = 'original'
+
+@dataclass
 class DomainAlignConfig:
     c1_anchor: str = 'rightmost_fitted_peak'
     peak_prominence_fraction: float = 0.05
@@ -109,5 +121,7 @@ class PipelineConfig:
     domain_align: DomainAlignConfig = field(default_factory=DomainAlignConfig)
     normalize: NormalizeConfig = field(default_factory=NormalizeConfig)
     pseudo_he: PseudoHEConfig = field(default_factory=PseudoHEConfig)
+    correction_method: str = 'contour'
+    e6: E6Config = field(default_factory=E6Config)
     def to_dict(self):
         return asdict(self)

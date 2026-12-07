@@ -37,8 +37,14 @@ def ensure_reference(input_path, decision, folder, cfg=None, z_indices=(150,218,
 
 
 def preparation_key(cfg):
-    names = ('core/litscan_preprocess_seam.py', 'core/litscan_preprocess_foreground.py', 'core/litscan_preprocess_subtract_bg.py', 'core/litscan_preprocess_distance_map.py', 'core/litscan_preprocess_histogram_align.py', 'io/litscan_preprocess_io.py', 'litscan_preprocess_pipeline.py', 'core/litscan_preprocess_create_reference.py')
+    names = ('core/litscan_preprocess_seam.py', 'core/litscan_preprocess_foreground.py', 'core/litscan_preprocess_subtract_bg.py', 'core/litscan_preprocess_background_utils.py', 'core/litscan_preprocess_rollingball.py', 'core/litscan_preprocess_distance_map.py', 'core/litscan_preprocess_histogram_align.py', 'io/litscan_preprocess_io.py', 'litscan_preprocess_pipeline.py', 'core/litscan_preprocess_create_reference.py')
     data = cfg.to_dict(); data.pop('pseudo_he')
+    if cfg.correction_method in ('e6', 'e6_v1'):
+        names += ('core/litscan_preprocess_distance_map_e6.py',)
+        if cfg.correction_method == 'e6_v1':
+            names += ('core/litscan_preprocess_distance_map_e6_v1.py',)
+    else:
+        data.pop('e6')
     sources = [PACKAGE_ROOT / name for name in names]
     sources.append(PACKAGE_ROOT.parent / 'common' / 'data' / 'litscan_tiff_pages.py')
     return hashlib.sha256((json.dumps(data,sort_keys=True)+''.join(source.read_text(encoding='utf-8') for source in sources)).encode()).hexdigest()

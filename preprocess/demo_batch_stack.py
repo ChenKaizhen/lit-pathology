@@ -65,6 +65,12 @@ def load_batch_config(path):
 	if not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], dict):
 		raise ValueError('base_params must contain exactly one object')
 	cfg = PipelineConfig()
+	cfg.correction_method = params[0].get('correction_method', 'contour')
+	if cfg.correction_method not in ('contour', 'e6', 'e6_v1'):
+		raise ValueError('base_params[0].correction_method must be contour, e6 or e6_v1')
+	cfg.e6.foreground_method = params[0].get('e6_foreground_method', 'original')
+	if cfg.e6.foreground_method not in ('original', 'contour_rules'):
+		raise ValueError('base_params[0].e6_foreground_method must be original or contour_rules')
 	for field, stage in STEP_FLAGS.items():
 		value = params[0].get(field)
 		if type(value) is not int or value not in (0, 1):

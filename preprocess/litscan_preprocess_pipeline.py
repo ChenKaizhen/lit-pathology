@@ -20,8 +20,12 @@ import tifffile
 from preprocess.config.litscan_preprocess_config import PipelineConfig
 from preprocess.io.litscan_preprocess_artifacts import dump_json, save_pair, new_run
 from preprocess.core.litscan_preprocess_seam import correct_seam_pair, load_seam_decision
-from preprocess.core.litscan_preprocess_subtract_bg import subtract_background_pair, subtract_c1_haze_pair
+from preprocess.core.litscan_preprocess_subtract_bg import subtract_background_pair
+from preprocess.core.litscan_preprocess_rollingball import subtract_c1_haze_pair
 from preprocess.core.litscan_preprocess_distance_map import correct_contour_gain_pair
+from preprocess.core.litscan_preprocess_distance_map_e6 import correct_e6_pair
+from preprocess.core.litscan_preprocess_distance_map_e6_v1 import correct_e6_pair as correct_e6_v1_pair
+from preprocess.core.litscan_preprocess_foreground import region_geometry
 from preprocess.core.litscan_preprocess_histogram_align import sample_pair, foreground_mask, fit_profile, align_pair, alignment_scales
 from preprocess.core.litscan_preprocess_normalize import normalize_pair, reference_windows
 from preprocess.core.litscan_preprocess_convert_he import render_pseudo_he
@@ -61,7 +65,19 @@ class LayerSession:
         return self.record('02_background')
 
     def distance(self):
-        self.pair, self.maps, self.details['distance'] = correct_contour_gain_pair(self.pair, self.volume.pixel_um, self.cfg.contour_gain)
+        method = self.cfg.correction_method
+        if method == 'contour' or (method in ('e6', 'e6_v1') and not self.cfg.contour_gain.enabled):
+            self.pair, self.maps, self.details['distance'] = correct_contour_gain_pair(self.pair, self.volume.pixel_um, self.cfg.contour_gain)
+            if method in ('e6', 'e6_v1'):
+                self.details['distance']['method'] = method
+        elif method in ('e6', 'e6_v1'):
+            geometry = region_geometry(self.pair, self.volume.pixel_um, self.cfg.contour_gain)
+            self.maps = {key: geometry[key] for key in ('labels', 'foreground', 'stride')}
+            del geometry
+            correct_pair = correct_e6_pair if method == 'e6' else correct_e6_v1_pair
+            self.pair, self.details['distance'] = correct_pair(self.pair, self.volume.pixel_um, self.cfg.e6)
+        else:
+            raise ValueError(f'Unknown intensity correction method: {method}')
         return self.record('03_distance')
 
     def haze(self):
@@ -234,9 +250,15 @@ def main(argv=None):
     parser.add_argument('--z',type=int,help='Explicit Z; otherwise choose an informative central candidate')
     parser.add_argument('--no-seam', action='store_true', help='Skip seam correction')
     parser.add_argument('--no-background', action='store_true', help='Skip smooth background subtraction')
-    parser.add_argument('--no-contour-gain', action='store_true', help='Skip contour gain correction')
+    parser.add_argument('--correction-method', choices=('contour', 'e6'), default='contour',
+                        help='Intensity correction after background subtraction (default: contour)')
+    parser.add_argument('--e6-foreground-method', choices=('original', 'contour_rules'), default='original',
+                        help='Foreground detection for E6 (default: original)')
+    parser.add_argument('--no-contour-gain', action='store_true', help='Skip the selected intensity correction')
     parser.add_argument('--no-c1-haze', action='store_true', help='Skip C1 rolling-ball haze subtraction')
     args=parser.parse_args(argv); cfg=PipelineConfig()
+    cfg.correction_method = args.correction_method
+    cfg.e6.foreground_method = args.e6_foreground_method
     if args.no_seam: cfg.seam.enabled = False
     if args.no_background: cfg.background.enabled = False
     if args.no_contour_gain: cfg.contour_gain.enabled = False
