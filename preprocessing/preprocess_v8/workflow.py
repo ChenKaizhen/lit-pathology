@@ -1,0 +1,90 @@
+"""Memory-bounded workstation session; retain only one native stage and small previews."""
+import gc
+from pathlib import Path
+import numpy as np
+import tifffile
+from .common.io_utils import dump_json, save_pair
+from .config import PipelineConfigV8
+from .seam import correct_seam_pair
+from .background import subtract_background_pair
+from .foreground import region_geometry
+from .haze import subtract_c1_constant
+from .contour_gain import correct_contour_gain_pair
+from .domain_align import sample_pair, foreground_mask, fit_profile, align_pair
+from .normalize import normalize_pair, reference_windows
+from .render import render_pseudo_he
+
+
+class LayerSession:
+    def __init__(self, volume, z, decision, output, cfg=None):
+        self.volume, self.z, self.decision = volume, int(z), decision
+        self.cfg = cfg or PipelineConfigV8()
+        self.output = Path(output)
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.stride = max(1, int(np.ceil(max(volume.shape_yx) / 1200)))
+        self.pair = [volume.read(z, c) for c in (0, 1)]
+        self.previews, self.paths = {}, {}
+        self.details = dict(z=self.z, input_path=str(volume.path), pixel_um=volume.pixel_um,
+                            config=self.cfg.to_dict(), scope='single_layer_inspection_not_full_stack')
+        self.record('00_raw')
+
+    def record(self, name):
+        self.paths[name] = save_pair(self.output, name, self.pair, self.volume.pixel_um, self.z)
+        self.previews[name] = [np.asarray(im[::self.stride, ::self.stride], np.float32).copy() for im in self.pair]
+        self.details['stage_paths'] = self.paths
+        dump_json(self.output / 'run.json', self.details)
+        gc.collect()
+
+    def seam(self):
+        self.pair, self.details['seam'] = correct_seam_pair(
+            self.pair, self.volume.pixel_um, decision=self.decision, cfg=self.cfg.seam)
+        self.record('01_seam')
+
+    def background(self):
+        self.pair, self.details['background'] = subtract_background_pair(
+            self.pair, self.volume.pixel_um, self.cfg.background)
+        self.record('02_background')
+
+    def geometry(self):
+        self.maps = region_geometry(self.pair, self.volume.pixel_um, self.cfg.contour_gain)
+
+    def haze(self):
+        self.pair, self.details['optional_constant'] = subtract_c1_constant(
+            self.pair, self.maps, self.cfg.c1_haze)
+        if self.cfg.c1_haze.enabled:
+            self.record('02b_optional_constant')
+
+    def distance(self):
+        self.pair, self.maps, self.details['distance'] = correct_contour_gain_pair(
+            self.pair, self.volume.pixel_um, self.cfg.contour_gain, geometry=self.maps)
+        # Only geometry is needed from now on, not its pre-background working intensities.
+        self.record('03_distance')
+        self.samples = sample_pair(self.pair, foreground_mask(self.maps), self.maps['stride'], self.cfg.domain_align)
+        self.profile = fit_profile(self.samples, self.cfg.domain_align, self.cfg.normalize)
+        self.details['source_profile'] = self.profile
+
+    def align(self, reference):
+        self.reference = reference
+        self.pair, self.scales = align_pair(self.pair, self.profile, reference)
+        self.details.update(alignment_scales=self.scales, reference=reference['reference_file'])
+        self.record('04_aligned')
+
+    def normalize(self):
+        self.windows = reference_windows(self.reference)
+        self.pair = normalize_pair(self.pair, self.windows, clip=self.cfg.normalize.clip)
+        self.details['normalization_windows'] = self.windows
+        self.record('05_normalized')
+
+    def render(self):
+        path = self.output / f'z{self.z:04d}_06_pseudo_he.tif'
+        rgb = tifffile.memmap(path, shape=(*self.pair[0].shape, 3), dtype='uint8', bigtiff=True,
+            photometric='rgb', metadata=dict(axes='YXS', pixel_um=self.volume.pixel_um, z=self.z),
+            resolution=(10000 / self.volume.pixel_um,) * 2, resolutionunit='CENTIMETER')
+        for y in range(0, self.pair[0].shape[0], 192):
+            rgb[y:y+192] = render_pseudo_he([im[y:y+192] for im in self.pair],
+                                          cfg=self.cfg.pseudo_he, already_normalized=True)
+        rgb.flush()
+        self.he = rgb[::self.stride, ::self.stride].copy()
+        rgb._mmap.close()
+        self.details['he_tiff'] = str(path)
+        dump_json(self.output / 'run.json', self.details)
