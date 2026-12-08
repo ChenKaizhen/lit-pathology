@@ -128,6 +128,66 @@ python -m preprocess.demo_batch_stack --reference-z 50 73 80
 - `references_info`: an array containing exactly one shared reference record.
 - `process_stack_info`: a non-empty array of target records, processed in order.
 
+#### Ordered preprocessing and custom steps
+
+The optional `stage_order` and `custom_steps` fields belong to the single
+`base_params` object. For example:
+
+```json
+{
+	"stitch_seam_enable": 1,
+	"subtract_background_enable": 1,
+	"contour_gain_enable": 1,
+	"c1_haze_enable": 1,
+	"correction_method": "contour",
+	"stage_order": ["seam", "background", "haze", "custom_gain", "distance"],
+	"custom_steps": [
+		{"id": "custom_gain", "script": "custom_gain.py", "function": "process", "params": {"gain": 1.1}}
+	]
+}
+```
+
+The built-in step IDs are `seam`, `background`, `distance` (the selected
+intensity correction), and `haze`. `stage_order` must contain each of them and
+each configured custom ID exactly once, including disabled built-in steps.
+Omitting both fields preserves the existing order and output names. Relative
+script paths are resolved against the JSON file's directory. Custom IDs begin
+with a letter and contain only letters, digits and underscores.
+
+A custom script must define the configured function (`process` by default),
+for example:
+
+```python
+def process(pair, pixel_um, *, params, context):
+		gain = float(params.get('gain', 1.0))
+		return [pair[0] * gain, pair[1] * gain], {'gain': gain}
+```
+
+`pair` contains two same-shaped 2D NumPy arrays. `pixel_um` is the pixel size;
+`params` is the configured JSON object; `context` contains `input_path`, `z`,
+and `is_reference`. Return a pair of finite real numeric 2D arrays with the
+original shape and a JSON-serializable details object. Negative values are not
+automatically clipped and may be rejected by later steps. Load only trusted
+scripts: importing them executes arbitrary Python code with process privileges.
+
+Each processing step runs on copies of the input channels. If it raises an
+exception or returns invalid outputs, its changes are discarded and the next
+step runs on the prior images. This isolation increases peak memory use. Errors
+loading configuration or scripts, sampling, fitting, alignment, saving, or
+plotting still stop the affected operation. The step statuses and exceptions
+are recorded in `run.json`; a completed target with a target or reference step
+failure is marked `COMPLETE_WITH_WARNINGS` in `summary.csv`. A reference with
+failed steps is saved for that run only and is not reused as a shared cache.
+
+Reference and target use the same configured order, but their actual successful
+steps can differ. The reference cache tracks the order, parameters and script
+contents, not external files, imported helper modules, or random state used by
+a script. Ensure those dependencies are stable or use a new output root. The
+sampling geometry is normally obtained when `distance` executes; if that step
+fails, it is recomputed after preprocessing. Reordering steps can change the
+foreground and output substantially, and not every ordering is appropriate for
+every image. Compare results on representative data before relying on them.
+
 Each record has string `id`, `region_id` and `folder_path` (a TIFF directory
 or a TIFF file). A directory must contain either one `*_p_<number>.tif[f]`
 file or one set of `*_p_0_g_<number>.tif[f]` groups sorted by numeric group ID.

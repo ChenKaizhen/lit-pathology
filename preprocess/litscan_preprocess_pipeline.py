@@ -8,6 +8,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import argparse
 import csv
+import copy
 import gc
 import json
 import re
@@ -30,21 +31,28 @@ from preprocess.core.litscan_preprocess_histogram_align import sample_pair, fore
 from preprocess.core.litscan_preprocess_normalize import normalize_pair, reference_windows
 from preprocess.core.litscan_preprocess_convert_he import render_pseudo_he
 from preprocess.core.litscan_preprocess_create_reference import ensure_reference
+from preprocess.core.litscan_preprocess_custom_steps import load_custom_steps
 from preprocess.io.litscan_preprocess_io import StitchedVolume, select_layer
 from preprocess.litscan_preprocess_plots import summary_figure
 
 class LayerSession:
     """One native layer in memory; only small stage previews are retained."""
-    def __init__(self, volume, z, decision, output, cfg=None):
+    def __init__(self, volume, z, decision, output, cfg=None, *, custom_steps=None, is_reference=False):
         self.volume, self.z, self.decision = volume, int(z), decision
         self.cfg = cfg or PipelineConfig()
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         self.stride = max(1, int(np.ceil(max(volume.shape_yx)/1200)))
         self.pair = list(volume.read_pair(z))
+        self.custom_steps = custom_steps or {}
+        self.is_reference = is_reference
+        self.maps = None
+        self.last_preprocess_stage = '00_raw'
+        self.normalized_stage = f'{len(self.cfg.stage_order) + 2:02d}_normalized'
         self.previews, self.paths = {}, {}
         self.details = dict(z=int(z), input_path=str(volume.path), pixel_um=volume.pixel_um,
-                            config=self.cfg.to_dict(), scope='single_layer_inspection_not_full_stack')
+                    config=self.cfg.to_dict(), scope='single_layer_inspection_not_full_stack',
+                            stages=[], warnings=[], custom_steps={})
         self.record('00_raw')
 
     def record(self, name):
@@ -55,53 +63,97 @@ class LayerSession:
         gc.collect()
         return self.previews[name]
 
-    def seam(self):
-        self.pair, self.details['seam'] = correct_seam_pair(self.pair, self.volume.pixel_um,
-                                                          decision=self.decision, cfg=self.cfg.seam)
-        return self.record('01_seam')
-
-    def background(self):
-        self.pair, self.details['background'] = subtract_background_pair(self.pair, self.volume.pixel_um, self.cfg.background)
-        return self.record('02_background')
-
-    def distance(self):
+    def _distance(self, pair):
         method = self.cfg.correction_method
         if method == 'contour' or (method in ('e6', 'e6_v1') and not self.cfg.contour_gain.enabled):
-            self.pair, self.maps, self.details['distance'] = correct_contour_gain_pair(self.pair, self.volume.pixel_um, self.cfg.contour_gain)
+            output, maps, details = correct_contour_gain_pair(pair, self.volume.pixel_um, self.cfg.contour_gain)
             if method in ('e6', 'e6_v1'):
-                self.details['distance']['method'] = method
+                details['method'] = method
         elif method in ('e6', 'e6_v1'):
-            geometry = region_geometry(self.pair, self.volume.pixel_um, self.cfg.contour_gain)
-            self.maps = {key: geometry[key] for key in ('labels', 'foreground', 'stride')}
+            geometry = region_geometry(pair, self.volume.pixel_um, self.cfg.contour_gain)
+            maps = {key: geometry[key] for key in ('labels', 'foreground', 'stride')}
             del geometry
             correct_pair = correct_e6_pair if method == 'e6' else correct_e6_v1_pair
-            self.pair, self.details['distance'] = correct_pair(self.pair, self.volume.pixel_um, self.cfg.e6)
+            output, details = correct_pair(pair, self.volume.pixel_um, self.cfg.e6)
         else:
             raise ValueError(f'Unknown intensity correction method: {method}')
-        return self.record('03_distance')
+        return output, details, maps
 
-    def haze(self):
-        self.pair, self.details['c1_haze'] = subtract_c1_haze_pair(self.pair, self.volume.pixel_um, self.cfg.c1_haze)
+    def run_stage(self, name, index):
+        label = 'c1_haze' if name == 'haze' else name
+        stage_name = f'{index:02d}_{label}'
+        maps = None
+        try:
+            pair = [np.asarray(image).copy() for image in self.pair]
+            if name == 'seam':
+                result, details = correct_seam_pair(pair, self.volume.pixel_um, decision=self.decision, cfg=self.cfg.seam)
+            elif name == 'background':
+                result, details = subtract_background_pair(pair, self.volume.pixel_um, self.cfg.background)
+            elif name == 'distance':
+                result, details, maps = self._distance(pair)
+            elif name == 'haze':
+                result, details = subtract_c1_haze_pair(pair, self.volume.pixel_um, self.cfg.c1_haze)
+            else:
+                config = next(step for step in self.cfg.custom_steps if step['id'] == name)
+                context = dict(input_path=str(self.volume.path), z=self.z, is_reference=self.is_reference)
+                result, details = self.custom_steps[name](pair, self.volume.pixel_um,
+                                                          params=copy.deepcopy(config['params']), context=context)
+                if not isinstance(details, dict):
+                    raise ValueError('Custom step details must be an object')
+                json.dumps(details, allow_nan=False)
+            if not isinstance(result, (list, tuple)) or len(result) != 2:
+                raise ValueError('Step must return two image channels')
+            checked = [np.asarray(image) for image in result]
+            if any(image.ndim != 2 or image.shape != self.pair[0].shape or image.dtype.kind not in 'uif'
+                   for image in checked):
+                raise ValueError('Step outputs must be real numeric 2D images with the original shape')
+            if any(not np.isfinite(image[start:start + 192]).all()
+                   for image in checked for start in range(0, image.shape[0], 192)):
+                raise ValueError('Step outputs must be finite')
+        except Exception as error:
+            warning = dict(stage=name, error_type=type(error).__name__, message=str(error))
+            self.details['warnings'].append(warning)
+            details = dict(enabled=False, reason='error', **warning)
+            status = 'error_skipped'
+        else:
+            self.pair = checked
+            if name == 'distance':
+                self.maps = maps
+            enabled = {'seam': self.cfg.seam.enabled, 'background': self.cfg.background.enabled,
+                       'distance': self.cfg.contour_gain.enabled, 'haze': self.cfg.c1_haze.enabled}.get(name, True)
+            status = 'applied' if enabled else 'disabled'
+        if name in ('seam', 'background', 'distance', 'haze'):
+            self.details[label] = details
+        else:
+            self.details['custom_steps'][name] = details
+        self.details['stages'].append(dict(id=name, stage=stage_name, status=status))
+        self.last_preprocess_stage = stage_name
+        return self.record(stage_name)
+
+    def sample(self):
+        if self.maps is None:
+            geometry = region_geometry(self.pair, self.volume.pixel_um, self.cfg.contour_gain)
+            self.maps = {key: geometry[key] for key in ('labels', 'foreground', 'stride')}
         self.samples = sample_pair(self.pair, foreground_mask(self.maps), self.maps['stride'], self.cfg.domain_align)
         self.profile = fit_profile(self.samples, self.cfg.domain_align, self.cfg.normalize)
         self.details['source_profile'] = self.profile
-        return self.record('04_c1_haze')
+        dump_json(self.output/'run.json', self.details)
 
     def align(self, reference):
         self.reference = reference
         self.pair, self.scales = align_pair(self.pair, self.profile, reference)
         self.details.update(alignment_scales=self.scales, reference=reference.get('reference_file'),
                             reference_preparation_key=reference.get('preparation_key'))
-        return self.record('05_aligned')
+        return self.record(f'{len(self.cfg.stage_order) + 1:02d}_aligned')
 
     def normalize(self):
         self.windows = reference_windows(self.reference)
         self.pair = normalize_pair(self.pair, self.windows, clip=self.cfg.normalize.clip)
         self.details['normalization_windows'] = self.windows
-        return self.record('06_normalized')
+        return self.record(self.normalized_stage)
 
     def render(self):
-        path = self.output/f'z{self.z:04d}_07_pseudo_he.tif'
+        path = self.output/f'z{self.z:04d}_{len(self.cfg.stage_order) + 3:02d}_pseudo_he.tif'
         rgb = tifffile.memmap(path, shape=(*self.pair[0].shape,3), dtype='uint8', bigtiff=True, photometric='rgb',
                               metadata=dict(axes='YXS', pixel_um=self.volume.pixel_um, z=self.z),
                               resolution=(10000/self.volume.pixel_um,)*2, resolutionunit='CENTIMETER')
@@ -118,7 +170,7 @@ class LayerSession:
         """Same upstream pixels/reference windows; change only the C1 anchor to P95."""
         scales = alignment_scales(self.profile,self.reference)
         scales[1] = self.reference['channels'][1]['p95']/self.profile['channels'][1]['p95']
-        pair = [im*np.float32(scales[c]) for c,im in enumerate(self.previews['04_c1_haze'])]
+        pair = [im*np.float32(scales[c]) for c,im in enumerate(self.previews[self.last_preprocess_stage])]
         normalized = normalize_pair(pair, self.windows, clip=self.cfg.normalize.clip)
         return render_pseudo_he(normalized, cfg=self.cfg.pseudo_he, already_normalized=True)
 
@@ -154,14 +206,15 @@ def find_decision(record, roots):
     return found[0]
 
 def prepare_layer(session, on_stage=None):
-    for name in ('seam', 'background', 'distance', 'haze'):
+    for index, name in enumerate(session.cfg.stage_order, start=1):
         if on_stage is not None:
             on_stage(name)
-        getattr(session, name)()
+        session.run_stage(name, index)
+    session.sample()
     return session
 
 
-def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,*,destination=None,layer_selector=None):
+def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,*,destination=None,layer_selector=None,custom_steps=None):
     volume=StitchedVolume(record['input_path'])
     selection=None
     if z is None and selection_from:
@@ -178,12 +231,16 @@ def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,
         destination=out/str(record['patient'])/record['stack_id']
     destination.mkdir(parents=True)
     dump_json(destination/'selection.json',selection or dict(selected_z=z,rule='explicit Z'))
-    session=LayerSession(volume,z,decision,destination,cfg)
+    session=LayerSession(volume,z,decision,destination,cfg,custom_steps=custom_steps)
     prepare_layer(session, lambda name: print(record['stack_id'], f'Z{z}', name, flush=True))
+    session.details['reference_warnings'] = reference.get('warnings', [])
     session.align(reference); session.normalize(); session.render()
     fig=summary_figure(session,record['stack_id']); png=destination/'summary.png'
     fig.savefig(png,dpi=130); plt.close(fig)
-    row=dict(stack_id=record['stack_id'],patient=record['patient'],z=z,status='COMPLETE',png=str(png),error='')
+    warning_count = len(session.details['warnings']) + len(session.details['reference_warnings'])
+    row=dict(stack_id=record['stack_id'],patient=record['patient'],z=z,
+             status='COMPLETE_WITH_WARNINGS' if warning_count else 'COMPLETE',
+             warning_count=warning_count,png=str(png),error='')
     row.update(c0_scale=session.scales[0],c1_scale=session.scales[1],
                c1_source_peak=session.profile['channels'][1]['anchor'],c1_reference_peak=reference['channels'][1]['anchor'])
     del session; gc.collect()
@@ -192,17 +249,21 @@ def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,
 def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, reference_z,
               decision_for, *, z=None, selection_from=None, flat_output=False, plan_metadata=None,
               layer_selector=None):
+    custom_steps = load_custom_steps(cfg)
+
     def prepare_reference_layer(volume, z, decision, destination, cfg):
-        return prepare_layer(LayerSession(volume, z, decision, destination, cfg))
+        return prepare_layer(LayerSession(volume, z, decision, destination, cfg,
+                                          custom_steps=custom_steps, is_reference=True))
 
     reference = ensure_reference(ref_input, ref_decision, reference_root, cfg,
-                                 z_indices=reference_z, prepare_layer=prepare_reference_layer)
+                                 z_indices=reference_z, prepare_layer=prepare_reference_layer,
+                                 warning_folder=out / 'reference_uncached')
     plan = dict(records=records, config=cfg.to_dict(), reference=reference['reference_file'])
     if plan_metadata is not None:
         plan.update(plan_metadata)
     dump_json(out / 'plan.json', plan)
     rows = []
-    fields = ['stack_id', 'patient', 'z', 'status', 'png', 'error', 'c0_scale', 'c1_scale',
+    fields = ['stack_id', 'patient', 'z', 'status', 'warning_count', 'png', 'error', 'c0_scale', 'c1_scale',
               'c1_source_peak', 'c1_reference_peak']
     record_fields = ('id', 'region_id', 'input_path', 'seam_info_path') if flat_output else ()
     if flat_output:
@@ -212,7 +273,7 @@ def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, refere
         try:
             decision = decision_for(record) if cfg.seam.enabled else None
             row = process_record(record, decision, out, cfg, reference, z, selection_from,
-                                 destination=destination, layer_selector=layer_selector)
+                                 destination=destination, layer_selector=layer_selector, custom_steps=custom_steps)
         except Exception as error:
             traceback.print_exc()
             row = dict(stack_id=record['stack_id'], patient=record['patient'], status='ERROR', error=str(error))
@@ -228,6 +289,7 @@ def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, refere
         gc.collect()
     print('RESULTS:', out, flush=True)
     print('COMPLETE:', sum(row['status'] == 'COMPLETE' for row in rows),
+          'WARNINGS:', sum(row['status'] == 'COMPLETE_WITH_WARNINGS' for row in rows),
           'ERROR:', sum(row['status'] == 'ERROR' for row in rows))
     if any(row['status'] == 'ERROR' for row in rows):
         raise SystemExit(1)

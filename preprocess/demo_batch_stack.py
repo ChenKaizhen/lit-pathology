@@ -8,7 +8,7 @@ import re
 
 import matplotlib
 
-from .config.litscan_preprocess_config import PipelineConfig
+from .config.litscan_preprocess_config import PipelineConfig, configure_steps
 from .core.litscan_preprocess_seam import load_seam_decision
 from .io.litscan_preprocess_artifacts import new_run
 
@@ -76,6 +76,9 @@ def load_batch_config(path):
 		if type(value) is not int or value not in (0, 1):
 			raise ValueError(f'base_params[0].{field} must be the integer 0 or 1')
 		getattr(cfg, stage).enabled = bool(value)
+	cfg.stage_order = params[0].get('stage_order', cfg.stage_order)
+	cfg.custom_steps = params[0].get('custom_steps', [])
+	configure_steps(cfg, path.parent)
 
 	references = data.get('references_info')
 	if not isinstance(references, list) or len(references) != 1:

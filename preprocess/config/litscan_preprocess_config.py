@@ -1,6 +1,8 @@
 """Editable parameters for the six-stage, single-layer workflow."""
 from dataclasses import dataclass, field, asdict
+import json
 from pathlib import Path
+import re
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 REFERENCE_DIR = PACKAGE_ROOT / 'assets'
@@ -123,5 +125,48 @@ class PipelineConfig:
     pseudo_he: PseudoHEConfig = field(default_factory=PseudoHEConfig)
     correction_method: str = 'contour'
     e6: E6Config = field(default_factory=E6Config)
+    stage_order: list[str] = field(default_factory=lambda: ['seam', 'background', 'distance', 'haze'])
+    custom_steps: list[dict] = field(default_factory=list)
     def to_dict(self):
         return asdict(self)
+
+
+def configure_steps(cfg: PipelineConfig, base_dir: Path) -> None:
+    builtins = ('seam', 'background', 'distance', 'haze')
+    if not isinstance(cfg.custom_steps, list):
+        raise ValueError('custom_steps must be an array')
+    steps = []
+    identifiers = set(builtins) | {'raw', 'aligned', 'normalized', 'pseudo_he', 'c1_haze'}
+    for step in cfg.custom_steps:
+        if not isinstance(step, dict):
+            raise ValueError('Each custom step must be an object')
+        name, script = step.get('id'), step.get('script')
+        function, params = step.get('function', 'process'), step.get('params', {})
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', name):
+            raise ValueError('Custom step id must contain only letters, digits and underscores')
+        if name.casefold() in identifiers:
+            raise ValueError(f'Duplicate or reserved custom step id: {name}')
+        identifiers.add(name.casefold())
+        if not isinstance(script, str) or not script.strip():
+            raise ValueError(f'Custom step {name} requires a script path')
+        script_path = Path(script)
+        if script_path.anchor and not script_path.is_absolute():
+            raise ValueError(f'Custom step {name} requires a fully qualified or relative script path')
+        script_path = (script_path if script_path.is_absolute() else base_dir / script_path).resolve()
+        if script_path.suffix.lower() != '.py' or not script_path.is_file():
+            raise ValueError(f'Custom step {name} script must be an existing .py file: {script_path}')
+        if not isinstance(function, str) or not function.isidentifier():
+            raise ValueError(f'Custom step {name} function must be a Python identifier')
+        if not isinstance(params, dict):
+            raise ValueError(f'Custom step {name} params must be an object')
+        try:
+            json.dumps(params, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f'Custom step {name} params must be JSON serializable') from error
+        steps.append(dict(id=name, script=str(script_path), function=function, params=params))
+    if not isinstance(cfg.stage_order, list) or not all(isinstance(name, str) for name in cfg.stage_order):
+        raise ValueError('stage_order must be an array of step ids')
+    expected = set(builtins) | {step['id'] for step in steps}
+    if len(cfg.stage_order) != len(expected) or set(cfg.stage_order) != expected:
+        raise ValueError('stage_order must contain each built-in and custom step exactly once')
+    cfg.custom_steps = steps

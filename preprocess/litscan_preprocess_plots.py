@@ -41,8 +41,8 @@ def summary_figure(session, stack_id):
         upper=float(np.percentile(pos,99.5)) if pos.size else 1.
         for j,name in enumerate(stages):
             image=session.previews[name][c]
-            ax=fig.add_subplot(grid[c,j]); ax.imshow(image,cmap='gray',vmin=0,vmax=1 if name=='06_normalized' else upper)
-            ax.set_title(f'C{c} | {name}\n0–{1 if name=="06_normalized" else upper:.4g}',fontsize=9); ax.axis('off')
+            ax=fig.add_subplot(grid[c,j]); ax.imshow(image,cmap='gray',vmin=0,vmax=1 if name==session.normalized_stage else upper)
+            ax.set_title(f'C{c} | {name}\n0–{1 if name==session.normalized_stage else upper:.4g}',fontsize=9); ax.axis('off')
     split=len(stages)//2
     for c,sl in enumerate((slice(0,split),slice(split,len(stages)))):
         draw_histogram(fig.add_subplot(grid[2,sl]),session,c)
