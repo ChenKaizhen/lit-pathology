@@ -9,6 +9,7 @@ if not __package__:
 import argparse
 import csv
 import copy
+from dataclasses import replace
 import gc
 import json
 import re
@@ -19,15 +20,16 @@ if __name__ == '__main__': matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import tifffile
 from preprocess.config.litscan_preprocess_config import PipelineConfig
-from preprocess.io.litscan_preprocess_artifacts import dump_json, save_pair, new_run
+from preprocess.io.litscan_preprocess_artifacts import dump_json, save_pair, save_gradient_pair, new_run
 from preprocess.core.litscan_preprocess_seam import correct_seam_pair, load_seam_decision
 from preprocess.core.litscan_preprocess_subtract_bg import subtract_background_pair
 from preprocess.core.litscan_preprocess_rollingball import subtract_c1_haze_pair
 from preprocess.core.litscan_preprocess_distance_map import correct_contour_gain_pair
+from preprocess.core.litscan_preprocess_distance_map_rim import correct_rim_gain_pair
 from preprocess.core.litscan_preprocess_distance_map_e6 import correct_e6_pair
 from preprocess.core.litscan_preprocess_distance_map_e6_v1 import correct_e6_pair as correct_e6_v1_pair
 from preprocess.core.litscan_preprocess_foreground import region_geometry
-from preprocess.core.litscan_preprocess_histogram_align import sample_pair, foreground_mask, fit_profile, align_pair, alignment_scales
+from preprocess.core.litscan_preprocess_histogram_align import sample_pair, foreground_mask, fit_profile, align_pair
 from preprocess.core.litscan_preprocess_normalize import normalize_pair, reference_windows
 from preprocess.core.litscan_preprocess_convert_he import render_pseudo_he
 from preprocess.core.litscan_preprocess_create_reference import ensure_reference
@@ -65,7 +67,10 @@ class LayerSession:
 
     def _distance(self, pair):
         method = self.cfg.correction_method
-        if method == 'contour' or (method in ('e6', 'e6_v1') and not self.cfg.contour_gain.enabled):
+        if method == 'rim':
+            rim_cfg = replace(self.cfg.rim, enabled=self.cfg.contour_gain.enabled)
+            output, maps, details = correct_rim_gain_pair(pair, self.volume.pixel_um, rim_cfg)
+        elif method == 'contour' or (method in ('e6', 'e6_v1') and not self.cfg.contour_gain.enabled):
             output, maps, details = correct_contour_gain_pair(pair, self.volume.pixel_um, self.cfg.contour_gain)
             if method in ('e6', 'e6_v1'):
                 details['method'] = method
@@ -166,14 +171,6 @@ class LayerSession:
         dump_json(self.output/'run.json',self.details)
         return self.he
 
-    def p95_control_he(self):
-        """Same upstream pixels/reference windows; change only the C1 anchor to P95."""
-        scales = alignment_scales(self.profile,self.reference)
-        scales[1] = self.reference['channels'][1]['p95']/self.profile['channels'][1]['p95']
-        pair = [im*np.float32(scales[c]) for c,im in enumerate(self.previews[self.last_preprocess_stage])]
-        normalized = normalize_pair(pair, self.windows, clip=self.cfg.normalize.clip)
-        return render_pseudo_he(normalized, cfg=self.cfg.pseudo_he, already_normalized=True)
-
 ROOTS=['J:/pathology','H:/pathology','I:/pathology/MaryHospital_preprocess','F:/Pathology/output_1120']
 PATIENTS=['17184','18453','19189','21592','21864','22142','22143','22211','22585']
 
@@ -214,7 +211,7 @@ def prepare_layer(session, on_stage=None):
     return session
 
 
-def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,*,destination=None,layer_selector=None,custom_steps=None):
+def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,*,destination=None,layer_selector=None,custom_steps=None,save_gradients=False,evaluation_options=None):
     volume=StitchedVolume(record['input_path'])
     selection=None
     if z is None and selection_from:
@@ -234,21 +231,43 @@ def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,
     session=LayerSession(volume,z,decision,destination,cfg,custom_steps=custom_steps)
     prepare_layer(session, lambda name: print(record['stack_id'], f'Z{z}', name, flush=True))
     session.details['reference_warnings'] = reference.get('warnings', [])
-    session.align(reference); session.normalize(); session.render()
+    session.align(reference); session.normalize()
+    if save_gradients:
+        paths = save_gradient_pair(destination, session.pair, volume.pixel_um, z)
+        session.details['gradient'] = dict(paths=paths, method='sobel_magnitude', boundary='reflect',
+                                           units='normalized_intensity_per_um')
+        dump_json(destination/'run.json', session.details)
+    session.render()
     fig=summary_figure(session,record['stack_id']); png=destination/'summary.png'
     fig.savefig(png,dpi=130); plt.close(fig)
+    if evaluation_options is not None:
+        try:
+            from preprocess.core.litscan_preprocess_evaluation import evaluate_layer
+            session.details['evaluation'] = evaluate_layer(session, record, **evaluation_options)
+            if session.details['evaluation']['status'] == 'not_evaluable':
+                session.details['warnings'].append(dict(stage='evaluation', error_type='NotEvaluable',
+                                                        message='No ROI has evaluable edge metrics'))
+        except Exception as error:
+            warning = dict(stage='evaluation', error_type=type(error).__name__, message=str(error))
+            session.details['warnings'].append(warning)
+            session.details['evaluation'] = dict(status='error', **warning)
+        dump_json(destination/'run.json', session.details)
     warning_count = len(session.details['warnings']) + len(session.details['reference_warnings'])
     row=dict(stack_id=record['stack_id'],patient=record['patient'],z=z,
              status='COMPLETE_WITH_WARNINGS' if warning_count else 'COMPLETE',
              warning_count=warning_count,png=str(png),error='')
     row.update(c0_scale=session.scales[0],c1_scale=session.scales[1],
                c1_source_peak=session.profile['channels'][1]['anchor'],c1_reference_peak=reference['channels'][1]['anchor'])
+    if evaluation_options is not None:
+        evaluation = session.details['evaluation']
+        row.update(evaluation_status=evaluation.get('status', 'complete'),
+                   evaluation_metrics=evaluation.get('metrics', ''))
     del session; gc.collect()
     return row
 
 def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, reference_z,
               decision_for, *, z=None, selection_from=None, flat_output=False, plan_metadata=None,
-              layer_selector=None):
+              layer_selector=None, save_gradients=False, evaluation_options=None):
     custom_steps = load_custom_steps(cfg)
 
     def prepare_reference_layer(volume, z, decision, destination, cfg):
@@ -265,6 +284,8 @@ def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, refere
     rows = []
     fields = ['stack_id', 'patient', 'z', 'status', 'warning_count', 'png', 'error', 'c0_scale', 'c1_scale',
               'c1_source_peak', 'c1_reference_peak']
+    if evaluation_options is not None:
+        fields.extend(('evaluation_status', 'evaluation_metrics'))
     record_fields = ('id', 'region_id', 'input_path', 'seam_info_path') if flat_output else ()
     if flat_output:
         fields.extend((*record_fields, 'output_dir'))
@@ -273,7 +294,8 @@ def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, refere
         try:
             decision = decision_for(record) if cfg.seam.enabled else None
             row = process_record(record, decision, out, cfg, reference, z, selection_from,
-                                 destination=destination, layer_selector=layer_selector, custom_steps=custom_steps)
+                                 destination=destination, layer_selector=layer_selector, custom_steps=custom_steps,
+                                 save_gradients=save_gradients, evaluation_options=evaluation_options)
         except Exception as error:
             traceback.print_exc()
             row = dict(stack_id=record['stack_id'], patient=record['patient'], status='ERROR', error=str(error))
@@ -287,6 +309,24 @@ def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, refere
             writer.writeheader()
             writer.writerows(rows)
         gc.collect()
+    if evaluation_options is not None:
+        metrics = []
+        for row in rows:
+            if row.get('evaluation_metrics'):
+                with Path(row['evaluation_metrics']).open(newline='', encoding='utf-8') as stream:
+                    metrics.extend(csv.DictReader(stream))
+        if metrics:
+            with (out / 'evaluation_metrics.csv').open('w', newline='', encoding='utf-8') as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(metrics[0]))
+                writer.writeheader()
+                writer.writerows(metrics)
+            from preprocess.core.litscan_preprocess_evaluation import summarize_rows
+            summaries = summarize_rows(metrics)
+            if summaries:
+                with (out / 'evaluation_summary.csv').open('w', newline='', encoding='utf-8') as stream:
+                    writer = csv.DictWriter(stream, fieldnames=list(summaries[0]))
+                    writer.writeheader()
+                    writer.writerows(summaries)
     print('RESULTS:', out, flush=True)
     print('COMPLETE:', sum(row['status'] == 'COMPLETE' for row in rows),
           'WARNINGS:', sum(row['status'] == 'COMPLETE_WITH_WARNINGS' for row in rows),
@@ -312,7 +352,7 @@ def main(argv=None):
     parser.add_argument('--z',type=int,help='Explicit Z; otherwise choose an informative central candidate')
     parser.add_argument('--no-seam', action='store_true', help='Skip seam correction')
     parser.add_argument('--no-background', action='store_true', help='Skip smooth background subtraction')
-    parser.add_argument('--correction-method', choices=('contour', 'e6'), default='contour',
+    parser.add_argument('--correction-method', choices=('contour', 'e6', 'rim'), default='contour',
                         help='Intensity correction after background subtraction (default: contour)')
     parser.add_argument('--e6-foreground-method', choices=('original', 'contour_rules'), default='original',
                         help='Foreground detection for E6 (default: original)')

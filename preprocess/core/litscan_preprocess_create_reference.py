@@ -46,6 +46,10 @@ def ensure_reference(input_path, decision, folder, cfg=None, z_indices=(150,218,
 def preparation_key(cfg):
     names = ('core/litscan_preprocess_seam.py', 'core/litscan_preprocess_foreground.py', 'core/litscan_preprocess_subtract_bg.py', 'core/litscan_preprocess_background_utils.py', 'core/litscan_preprocess_rollingball.py', 'core/litscan_preprocess_custom_steps.py', 'core/litscan_preprocess_distance_map.py', 'core/litscan_preprocess_histogram_align.py', 'io/litscan_preprocess_io.py', 'litscan_preprocess_pipeline.py', 'core/litscan_preprocess_create_reference.py')
     data = cfg.to_dict(); data.pop('pseudo_he')
+    if cfg.correction_method == 'rim':
+        names += ('core/litscan_preprocess_distance_map_rim.py',)
+    else:
+        data.pop('rim')
     if cfg.correction_method in ('e6', 'e6_v1'):
         names += ('core/litscan_preprocess_distance_map_e6.py',)
         if cfg.correction_method == 'e6_v1':

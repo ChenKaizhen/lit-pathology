@@ -46,13 +46,14 @@ def summary_figure(session, stack_id):
     split=len(stages)//2
     for c,sl in enumerate((slice(0,split),slice(split,len(stages)))):
         draw_histogram(fig.add_subplot(grid[2,sl]),session,c)
-    if session.cfg.correction_method == 'e6_v1':
+    if session.cfg.correction_method == 'rim':
+        method = 'Rim' if session.cfg.contour_gain.enabled else 'Rim bypassed'
+    elif session.cfg.correction_method == 'e6_v1':
         method = 'E6 v1' if session.cfg.contour_gain.enabled else 'E6 v1 bypassed'
     else:
         method = 'E6' if session.cfg.correction_method == 'e6' and session.cfg.contour_gain.enabled else 'V6'
-    for sl,image,title in [(slice(0,split),session.p95_control_he(),'P95 anchor control | same upstream and H&E settings'),
-                            (slice(split,len(stages)),session.he,f'{method} | rightmost fitted C1 peak')]:
-        ax=fig.add_subplot(grid[3,sl]); ax.imshow(image); ax.set_title(title); ax.axis('off')
+    ax=fig.add_subplot(grid[3,:]); ax.imshow(session.he)
+    ax.set_title(f'{method} | rightmost fitted C1 peak'); ax.axis('off')
     fig.suptitle(f'{stack_id} | Z{session.z} | Single-layer inspection | Raw through H&E | Shared raw gray windows',fontsize=14)
     fig.tight_layout(rect=(0,0,1,.97))
     return fig

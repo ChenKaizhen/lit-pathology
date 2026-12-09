@@ -72,6 +72,15 @@ class ContourGainConfig:
     enabled: bool = True
 
 @dataclass
+class RimGainConfig(ContourGainConfig):
+    dim_strength: float = 1.0
+    max_channel_delta_diff: float | None = None
+    peak_activation_start_ratio: float = 1.05
+    peak_activation_full_ratio: float = 1.20
+    peak_min_width_um: float = 20.0
+    dim_spatial_smooth_um: float = 10.0
+
+@dataclass
 class E6Config:
     working_size: int = 512
     scale: float = 0.045
@@ -107,8 +116,8 @@ class NormalizeConfig:
 
 @dataclass
 class PseudoHEConfig:
-    ke: float = 3.864
-    kh: float = 8.853
+    ke: float = 3.961
+    kh: float = 14.979
     strength: float = 0.70
     # Render-only non-nuclear C1 baseline (normalized units): nucleus = max(C1n - c1_baseline, 0).
     c1_baseline: float = 0.0
@@ -125,6 +134,7 @@ class PipelineConfig:
     pseudo_he: PseudoHEConfig = field(default_factory=PseudoHEConfig)
     correction_method: str = 'contour'
     e6: E6Config = field(default_factory=E6Config)
+    rim: RimGainConfig = field(default_factory=RimGainConfig)
     stage_order: list[str] = field(default_factory=lambda: ['seam', 'background', 'distance', 'haze'])
     custom_steps: list[dict] = field(default_factory=list)
     def to_dict(self):

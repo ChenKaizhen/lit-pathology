@@ -17,7 +17,11 @@ The demo writes synthetic TIFF inputs, seam metadata, three reference layers
 and all target outputs into a new temporary directory printed as `DEMO`.
 Pass `--output <folder>` to create a new demo directory under that folder.
 The demo uses reference Z indices `1 2 3`; production still defaults to
-`150 218 240` and uses the same algorithm parameters as V6.
+`150 218 240`. The default upstream settings follow V6, while pseudo-H&E
+uses the V8 coefficients KE=3.961 and KH=14.979, with strength 0.70 and C1
+baseline 0. The rendering formula and normalization remain unchanged. Other
+upstream settings, including haze removal, can differ from V8, so matching
+these coefficients does not make the entire pipeline equivalent to V8.
 
 ## Workstation
 
@@ -30,9 +34,12 @@ Inventory and seam decisions are still external inputs. The default output
 root is `J:/pathology/preprocess_litscan` to keep V6 artifacts and reference
 caches separate. `--output` overrides it. Each run produces a plan and CSV
 summary, plus stage TIFFs, a pseudo-H&E TIFF, JSON and a summary PNG per target.
-The P95 comparison in the summary is a preview, not the exported H&E.
+The summary displays the same fitted-peak alignment used for the exported H&E.
 Reference cache keys do not hash TIFF contents; clear the corresponding new
 cache or use another output root if the reference TIFF changes in place.
+Rendering coefficients do not affect reference fitting or invalidate its cache.
+An existing reference JSON retains its creation-time config snapshot; the
+current run's rendering coefficients are recorded in `plan.json` and `run.json`.
 
 Background subtraction and C1 haze removal are separate in-memory operations:
 `preprocess.core.litscan_preprocess_subtract_bg` handles both-channel smooth
@@ -53,7 +60,7 @@ All corrections are enabled by default. The workstation pipeline and
 | --- | --- |
 | `--no-seam` | Seam correction |
 | `--no-background` | Smooth background subtraction for both channels |
-| `--no-contour-gain` | The selected intensity correction (`contour` or `e6`) |
+| `--no-contour-gain` | The selected intensity correction (`contour`, `e6`, `e6_v1` or `rim`) |
 | `--no-c1-haze` | C1 rolling-ball haze subtraction |
 
 For example, to process a single stack without seam or background correction:
@@ -96,6 +103,28 @@ independently, so compare C1/C0 ratios, tissue contrast and pseudo-H&E against
 `contour` before adopting it. This is not a reproduction of the full-volume
 workstation pipeline, which applies E6 before its background subtraction.
 
+### V8 rim distance correction
+
+Select `--correction-method rim` on the workstation or single-stack command,
+or set `"correction_method": "rim"` in the batch JSON. The rim method uses
+linear-intensity medians, supported edge peaks, peak-aligned smoothing between
+perimeter segments, and independent channel gains. Its parameters are in
+`PipelineConfig.rim`, with the V8 defaults; batch JSON does not override them.
+`contour_gain_enable` or `--no-contour-gain` controls whether the selected
+distance correction runs, including rim. A disabled correction preserves the
+input pixels while retaining foreground geometry for sampling.
+
+Reference and target use the same selected method and stage order, and the rim
+reference cache tracks its parameters and implementation. Existing stage TIFF
+names are retained; `run.json` reports the method and its segment diagnostics.
+Only the rim algorithm is migrated: the existing rolling-ball haze remains
+unchanged. All correction methods use the V8 pseudo-H&E defaults. Set
+`c1_haze_enable` to `0` in batch JSON, or pass
+`--no-c1-haze`, to omit rolling-ball haze as in the V8 default. The geometry is
+computed from the input at the configured distance stage, so changing stage
+order can change results and does not reproduce V8's optional constant-haze
+workflow. This package's output is not necessarily identical to full V8.
+
 The JSON batch command also supports `correction_method: "e6_v1"` as a
 separate alternative to `contour` and `e6`. It independently fits both
 channels using the same E6 configuration and foreground selector. The v1
@@ -121,7 +150,7 @@ python -m preprocess.demo_batch_stack --reference-z 50 73 80
 - `base_params`: one object in an array, with integer `0` or `1` for
 	`stitch_seam_enable`, `subtract_background_enable`, `contour_gain_enable`
 	and `c1_haze_enable`. The optional `correction_method` is `contour` (default),
-	`e6` or `e6_v1`; `contour_gain_enable` enables or disables the selected method.
+	`e6`, `e6_v1` or `rim`; `contour_gain_enable` enables or disables the selected method.
 	Set `e6_foreground_method` to `contour_rules` to use the alternate E6
 	foreground detector, or omit it for the default `original`.
 	These settings apply to both reference and targets.
@@ -209,6 +238,70 @@ without evaluating candidate planes. The demo writes its stage TIFFs,
 resolved reference and `summary.csv` with each target's paths and status.
 Invalid configuration or a failed reference stops the batch. A failed target
 gets `error.json`, the remaining targets still run, and the final exit code is 1.
+
+Before pseudo-H&E rendering, the JSON batch also saves
+`z<Z>_gradient_C0.tif` and `z<Z>_gradient_C1.tif` for each target. These are
+float32 XY Sobel gradient magnitudes of the normalized channels, divided by
+eight and by the pixel size in micrometers; the units are normalized intensity
+per micrometer. Reflect boundaries are used, and `run.json` records the paths
+and method. They do not modify the pseudo-H&E input and are not generated for
+reference layers or by other entry points by default. The normalization window
+and clipping affect the gradients, and no additional noise smoothing or
+per-image contrast scaling is applied. Each pair uses approximately eight
+bytes per image pixel on disk, plus TIFF metadata. Export errors mark the target
+as failed. Changes to pipeline source may cause an existing reference cache to
+be rebuilt once.
+
+### Optional structure evaluation
+
+Enable reference-free evaluation for batch targets with:
+
+```powershell
+python -m preprocess.demo_batch_stack --config "<batch.json>" --reference-z 50 73 80 --evaluate
+```
+
+The switch is off by default. It evaluates saved outputs without changing them
+and does not process reference layers. The batch `evaluation_metrics.csv`
+contains all per-ROI rows. Each target has `evaluation/metrics.csv`,
+`evaluation/report.json`, and `evaluation/roi_*.png` overlays. `run.json`
+records paths and `summary.csv` reports evaluation status. Errors or no
+evaluable edges are recorded as warnings; partially evaluable results are
+marked `partial` and individual rows contain a reason. The batch continues.
+`evaluation_summary.csv` reports the median and 10th/90th percentiles across
+patients: ROI values are first reduced to a stack median, then stacks to a
+patient median. Counts show how many patients, stacks and ROI values contributed.
+
+The automatic, unreviewed union-tissue mask is computed from the raw channels
+on a reduced geometry grid. Up to 12 regularly sampled 512-pixel ROIs are
+evaluated at original resolution. These are not exhaustive or necessarily
+representative, and ROI boundaries and invalid RGB neighborhoods are excluded.
+Rows compare raw to normalized, normalized to the actual render input (including
+clipping and C1 baseline), and render input to pseudo-H&E. The latter uses an
+approximate inverse of the actual Beer-Lambert coefficients; RGB 0/255 endpoints
+are excluded and rank-deficient or ill-conditioned inverses are unavailable.
+The changed-render-input percentage and RGB-endpoint percentage do not by
+themselves establish structural loss.
+
+Edge pixels are thinned Sobel magnitude above a fixed threshold after Gaussian
+smoothing. Raw intensities use each target's foreground 1st/99th percentiles;
+normalized and recovered components retain their own values. The default
+threshold `0.02` per micrometer, Gaussian sigma `1` micrometer, and matching
+tolerance of two pixels are experimental, not calibrated acceptance limits.
+Use `--evaluation-threshold`, `--evaluation-sigma-um`,
+`--evaluation-tolerance-um`, `--evaluation-roi-size`, and
+`--evaluation-max-rois` to change them. Parameters and raw scales are saved in
+the report. Do not compare results produced with different settings.
+
+The report includes edge retention and unmatched-output percentages, input to
+nearest-output distance median/P95 in micrometers within each ROI, edge counts
+and densities, valid coverage, aligned-window-outside and nonpositive fractions.
+Window-outside fractions indicate clipping only when normalization clipping is
+enabled. Missing denominators and insufficient valid ROIs are blank in CSV and
+`null` in JSON. Overlay colors are green for matched input edges, red for
+unmatched input edges, cyan for unmatched output edges, and darkened for excluded
+areas. Figures require review: removed noise can count as a missing edge.
+These metrics are not a diagnostic score or proof of agreement with real H&E;
+thresholds and ROI selection require validation against independent human review.
 
 ## Manual seam review
 

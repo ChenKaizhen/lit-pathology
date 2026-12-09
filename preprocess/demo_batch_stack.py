@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -66,8 +67,8 @@ def load_batch_config(path):
 		raise ValueError('base_params must contain exactly one object')
 	cfg = PipelineConfig()
 	cfg.correction_method = params[0].get('correction_method', 'contour')
-	if cfg.correction_method not in ('contour', 'e6', 'e6_v1'):
-		raise ValueError('base_params[0].correction_method must be contour, e6 or e6_v1')
+	if cfg.correction_method not in ('contour', 'e6', 'e6_v1', 'rim'):
+		raise ValueError('base_params[0].correction_method must be contour, e6, e6_v1 or rim')
 	cfg.e6.foreground_method = params[0].get('e6_foreground_method', 'original')
 	if cfg.e6.foreground_method not in ('original', 'contour_rules'):
 		raise ValueError('base_params[0].e6_foreground_method must be original or contour_rules')
@@ -109,9 +110,21 @@ def main(argv=None):
 	parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='Batch JSON path (default: %(default)s)')
 	parser.add_argument('--output', type=Path, default=DEFAULT_OUTPUT, help='Batch output root (default: %(default)s)')
 	parser.add_argument('--reference-z', nargs='+', type=int, default=(50, 73, 80), help='Zero-based reference Z indices')
+	parser.add_argument('--evaluate', action='store_true', help='Evaluate structure preservation for target layers')
+	parser.add_argument('--evaluation-roi-size', type=int, default=512, help='Evaluation ROI width in pixels')
+	parser.add_argument('--evaluation-max-rois', type=int, default=12, help='Maximum ROIs per target')
+	parser.add_argument('--evaluation-sigma-um', type=float, default=1.0, help='Evaluation smoothing sigma in micrometers')
+	parser.add_argument('--evaluation-tolerance-um', type=float, help='Edge matching tolerance in micrometers (default: two pixels)')
+	parser.add_argument('--evaluation-threshold', type=float, default=0.02, help='Experimental gradient threshold per micrometer')
 	args = parser.parse_args(argv)
 	if min(args.reference_z) < 0 or len(set(args.reference_z)) != len(args.reference_z):
 		parser.error('--reference-z requires distinct, non-negative indices')
+	if (args.evaluation_roi_size < 8 or args.evaluation_max_rois < 1
+			or not math.isfinite(args.evaluation_sigma_um) or args.evaluation_sigma_um < 0
+			or (args.evaluation_tolerance_um is not None and
+				(not math.isfinite(args.evaluation_tolerance_um) or args.evaluation_tolerance_um < 0))
+			or not math.isfinite(args.evaluation_threshold) or args.evaluation_threshold <= 0):
+		parser.error('Invalid evaluation ROI size, count, smoothing, tolerance or threshold')
 	try:
 		cfg, reference, records = load_batch_config(args.config)
 	except (OSError, ValueError) as error:
@@ -129,10 +142,15 @@ def main(argv=None):
 		parser.error(f"Reference {reference['stack_id']} seam decision: {error}")
 	output = args.output.resolve()
 	out = new_run(output, 'run')
+	evaluation_options = dict(roi_size=args.evaluation_roi_size, max_rois=args.evaluation_max_rois,
+							  sigma_um=args.evaluation_sigma_um, tolerance_um=args.evaluation_tolerance_um,
+							  threshold=args.evaluation_threshold) if args.evaluate else None
 	run_batch(records, out, cfg, output / 'reference', reference['input_path'], ref_decision,
-			  args.reference_z, decision_for, flat_output=True, layer_selector=select_center_layer,
+			  args.reference_z, decision_for, flat_output=True, layer_selector=select_center_layer, save_gradients=True,
+			  evaluation_options=evaluation_options,
 			  plan_metadata=dict(config_path=str(args.config.resolve()),
-								 reference_record=reference, reference_z=args.reference_z))
+								 reference_record=reference, reference_z=args.reference_z,
+								 evaluation=evaluation_options))
 
 
 if __name__ == '__main__':

@@ -109,7 +109,7 @@ def main(argv=None):
 	parser.add_argument('--output', type=Path, default=OUTPUT_PATH, help='Output root for real data, or parent folder for synthetic demos')
 	parser.add_argument('--no-seam', action='store_true', help='Skip seam correction')
 	parser.add_argument('--no-background', action='store_true', help='Skip smooth background subtraction')
-	parser.add_argument('--correction-method', choices=('contour', 'e6'), default='contour')
+	parser.add_argument('--correction-method', choices=('contour', 'e6', 'rim'), default='contour')
 	parser.add_argument('--e6-foreground-method', choices=('original', 'contour_rules'), default='original')
 	parser.add_argument('--no-contour-gain', action='store_true', help='Skip the selected intensity correction')
 	parser.add_argument('--no-c1-haze', action='store_true', help='Skip C1 rolling-ball haze subtraction')
