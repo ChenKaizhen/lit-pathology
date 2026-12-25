@@ -27,8 +27,10 @@ def correct_seam_pair(pair, pixel_um, *, decision=None, cfg=None):
     cfg = cfg or SeamConfig()
     if not cfg.enabled:
         return [np.asarray(im, np.float32).copy() for im in pair], dict(enabled=False, reason='disabled')
-    if not decision or not decision['decision']['enabled']:
-        return [np.asarray(im, np.float32).copy() for im in pair], dict(enabled=False)
+    if decision is None:
+        return [np.asarray(im, np.float32).copy() for im in pair], dict(enabled=False, reason='missing_decision')
+    if not decision['decision']['enabled']:
+        return [np.asarray(im, np.float32).copy() for im in pair], dict(enabled=False, reason='decision_disabled')
     if cfg.estimator not in ('local', 'review'):
         raise ValueError('seam.estimator must be local or review')
     if not 0 <= cfg.strength <= 1 or cfg.max_gain < 1 or cfg.ramp_um <= 0:

@@ -4,11 +4,15 @@ print('sys.executable:',sys.executable,flush=True)
 import os
 for key in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS'): os.environ.setdefault(key,'1')
 from pathlib import Path
+from tempfile import TemporaryDirectory
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import argparse
 import csv
 import copy
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 import gc
 import json
@@ -39,7 +43,9 @@ from preprocess.litscan_preprocess_plots import summary_figure
 
 class LayerSession:
     """One native layer in memory; only small stage previews are retained."""
-    def __init__(self, volume, z, decision, output, cfg=None, *, custom_steps=None, is_reference=False):
+    def __init__(self, volume, z, decision, output, cfg=None, *, custom_steps=None, is_reference=False,
+                 save_intermediate=True, evaluation_folder=None, save_normalized_channels=False,
+                 save_raw_channels=True):
         self.volume, self.z, self.decision = volume, int(z), decision
         self.cfg = cfg or PipelineConfig()
         self.output = Path(output)
@@ -48,22 +54,35 @@ class LayerSession:
         self.pair = list(volume.read_pair(z))
         self.custom_steps = custom_steps or {}
         self.is_reference = is_reference
+        self.save_intermediate = save_intermediate
+        self.save_normalized_channels = save_normalized_channels
+        self.save_raw_channels = save_raw_channels
+        self.evaluation_folder = Path(evaluation_folder) if evaluation_folder is not None else None
         self.maps = None
         self.last_preprocess_stage = '00_raw'
         self.normalized_stage = f'{len(self.cfg.stage_order) + 2:02d}_normalized'
-        self.previews, self.paths = {}, {}
+        self.previews, self.paths, self.evaluation_paths = {}, {}, {}
         self.details = dict(z=int(z), input_path=str(volume.path), pixel_um=volume.pixel_um,
                     config=self.cfg.to_dict(), scope='single_layer_inspection_not_full_stack',
                             stages=[], warnings=[], custom_steps={})
         self.record('00_raw')
 
     def record(self, name):
-        self.paths[name] = save_pair(self.output, name, self.pair, self.volume.pixel_um, self.z)
-        self.previews[name] = [np.asarray(im[::self.stride,::self.stride], np.float32).copy() for im in self.pair]
+        is_target_raw = not self.is_reference and name == '00_raw'
+        save_target_output = not self.is_reference and (
+            (is_target_raw and self.save_raw_channels)
+            or (self.save_normalized_channels and name == self.normalized_stage))
+        if (self.save_intermediate and not (is_target_raw and not self.save_raw_channels)) or save_target_output:
+            self.paths[name] = save_pair(self.output, name, self.pair, self.volume.pixel_um, self.z)
+            self.evaluation_paths[name] = self.paths[name]
+        elif self.evaluation_folder is not None and (is_target_raw or name.endswith('_aligned') or name == self.normalized_stage):
+            self.evaluation_paths[name] = save_pair(self.evaluation_folder, name, self.pair, self.volume.pixel_um, self.z)
+        if self.save_intermediate:
+            self.previews[name] = [np.asarray(im[::self.stride,::self.stride], np.float32).copy() for im in self.pair]
         self.details['stage_paths'] = self.paths
         dump_json(self.output/'run.json', self.details)
         gc.collect()
-        return self.previews[name]
+        return self.previews.get(name)
 
     def _distance(self, pair):
         method = self.cfg.correction_method
@@ -127,6 +146,8 @@ class LayerSession:
             enabled = {'seam': self.cfg.seam.enabled, 'background': self.cfg.background.enabled,
                        'distance': self.cfg.contour_gain.enabled, 'haze': self.cfg.c1_haze.enabled}.get(name, True)
             status = 'applied' if enabled else 'disabled'
+            if name == 'seam' and enabled and not details.get('enabled', True):
+                status = 'skipped'
         if name in ('seam', 'background', 'distance', 'haze'):
             self.details[label] = details
         else:
@@ -211,9 +232,21 @@ def prepare_layer(session, on_stage=None):
     return session
 
 
-def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,*,destination=None,layer_selector=None,custom_steps=None,save_gradients=False,evaluation_options=None):
-    volume=StitchedVolume(record['input_path'])
-    selection=None
+def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,*,destination=None,layer_selector=None,custom_steps=None,save_gradients=False,evaluation_options=None,save_intermediate=True,volume=None,selection_details=None,save_normalized_channels=False,save_raw_channels=True):
+    options = dict(destination=destination, layer_selector=layer_selector, custom_steps=custom_steps,
+                   save_gradients=save_gradients, evaluation_options=evaluation_options,
+                   save_intermediate=save_intermediate, volume=volume, selection_details=selection_details,
+                   save_normalized_channels=save_normalized_channels, save_raw_channels=save_raw_channels)
+    if evaluation_options is not None and (not save_intermediate or not save_raw_channels):
+        with TemporaryDirectory(prefix='litscan_evaluation_') as folder:
+            return _process_record(record, decision, out, cfg, reference, z, selection_from,
+                                   evaluation_folder=folder, **options)
+    return _process_record(record, decision, out, cfg, reference, z, selection_from, **options)
+
+
+def _process_record(record,decision,out,cfg,reference,z=None,selection_from=None,*,destination=None,layer_selector=None,custom_steps=None,save_gradients=False,evaluation_options=None,save_intermediate=True,evaluation_folder=None,volume=None,selection_details=None,save_normalized_channels=False,save_raw_channels=True):
+    volume = volume if volume is not None else StitchedVolume(record['input_path'])
+    selection = selection_details
     if z is None and selection_from:
         base=Path(selection_from)
         for path in [base/str(record['patient'])/(record['stack_id']+'_selection.json'),
@@ -226,27 +259,32 @@ def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,
         z, selection = selector(volume, cfg)
     if destination is None:
         destination=out/str(record['patient'])/record['stack_id']
-    destination.mkdir(parents=True)
+    destination.mkdir(parents=True, exist_ok=True)
     dump_json(destination/'selection.json',selection or dict(selected_z=z,rule='explicit Z'))
-    session=LayerSession(volume,z,decision,destination,cfg,custom_steps=custom_steps)
+    session=LayerSession(volume,z,decision,destination,cfg,custom_steps=custom_steps,
+                         save_intermediate=save_intermediate, evaluation_folder=evaluation_folder,
+                         save_normalized_channels=save_normalized_channels, save_raw_channels=save_raw_channels)
     prepare_layer(session, lambda name: print(record['stack_id'], f'Z{z}', name, flush=True))
     session.details['reference_warnings'] = reference.get('warnings', [])
     session.align(reference); session.normalize()
-    if save_gradients:
+    if save_gradients and save_intermediate:
         paths = save_gradient_pair(destination, session.pair, volume.pixel_um, z)
         session.details['gradient'] = dict(paths=paths, method='sobel_magnitude', boundary='reflect',
                                            units='normalized_intensity_per_um')
         dump_json(destination/'run.json', session.details)
     session.render()
-    fig=summary_figure(session,record['stack_id']); png=destination/'summary.png'
-    fig.savefig(png,dpi=130); plt.close(fig)
+    png = ''
+    if save_intermediate:
+        fig=summary_figure(session,record['stack_id']); png=destination/'summary.png'
+        fig.savefig(png,dpi=130); plt.close(fig)
     if evaluation_options is not None:
         try:
             from preprocess.core.litscan_preprocess_evaluation import evaluate_layer
-            session.details['evaluation'] = evaluate_layer(session, record, **evaluation_options)
+            session.details['evaluation'] = evaluate_layer(session, record, save_visualizations=save_intermediate,
+                                                           **evaluation_options)
             if session.details['evaluation']['status'] == 'not_evaluable':
                 session.details['warnings'].append(dict(stage='evaluation', error_type='NotEvaluable',
-                                                        message='No ROI has evaluable edge metrics'))
+                                                        message='Both channels require evaluable structural ROIs'))
         except Exception as error:
             warning = dict(stage='evaluation', error_type=type(error).__name__, message=str(error))
             session.details['warnings'].append(warning)
@@ -256,23 +294,36 @@ def process_record(record,decision,out,cfg,reference,z=None,selection_from=None,
     row=dict(stack_id=record['stack_id'],patient=record['patient'],z=z,
              status='COMPLETE_WITH_WARNINGS' if warning_count else 'COMPLETE',
              warning_count=warning_count,png=str(png),error='')
+    seam_stage = next((stage for stage in session.details['stages'] if stage['id'] == 'seam'), {})
+    row.update(seam_status=seam_stage.get('status', ''), seam_reason=session.details.get('seam', {}).get('reason', ''))
     row.update(c0_scale=session.scales[0],c1_scale=session.scales[1],
                c1_source_peak=session.profile['channels'][1]['anchor'],c1_reference_peak=reference['channels'][1]['anchor'])
     if evaluation_options is not None:
         evaluation = session.details['evaluation']
         row.update(evaluation_status=evaluation.get('status', 'complete'),
-                   evaluation_metrics=evaluation.get('metrics', ''))
+                   structure_score=evaluation.get('structure_score'))
     del session; gc.collect()
     return row
 
+def _process_parallel_layer(record, decision, out, cfg, reference, selected_z, selection_from, options):
+    plt.switch_backend('Agg')
+    options['custom_steps'] = load_custom_steps(cfg)
+    return process_record(record, decision, out, cfg, reference, selected_z, selection_from, **options)
+
+
 def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, reference_z,
               decision_for, *, z=None, selection_from=None, flat_output=False, plan_metadata=None,
-              layer_selector=None, save_gradients=False, evaluation_options=None):
+              layer_selector=None, save_gradients=False, evaluation_options=None, destination_for=None,
+              save_intermediate=True, selections_for=None, separate_layers=False, save_normalized_channels=False,
+              save_raw_channels=True, workers=1):
+    if type(workers) is not int or workers < 1:
+        raise ValueError('workers must be a positive integer')
     custom_steps = load_custom_steps(cfg)
 
     def prepare_reference_layer(volume, z, decision, destination, cfg):
         return prepare_layer(LayerSession(volume, z, decision, destination, cfg,
-                                          custom_steps=custom_steps, is_reference=True))
+                                          custom_steps=custom_steps, is_reference=True,
+                                          save_intermediate=save_intermediate))
 
     reference = ensure_reference(ref_input, ref_decision, reference_root, cfg,
                                  z_indices=reference_z, prepare_layer=prepare_reference_layer,
@@ -282,51 +333,87 @@ def run_batch(records, out, cfg, reference_root, ref_input, ref_decision, refere
         plan.update(plan_metadata)
     dump_json(out / 'plan.json', plan)
     rows = []
-    fields = ['stack_id', 'patient', 'z', 'status', 'warning_count', 'png', 'error', 'c0_scale', 'c1_scale',
+    fields = ['stack_id', 'patient', 'z', 'status', 'warning_count', 'png', 'error', 'seam_status', 'seam_reason', 'c0_scale', 'c1_scale',
               'c1_source_peak', 'c1_reference_peak']
     if evaluation_options is not None:
-        fields.extend(('evaluation_status', 'evaluation_metrics'))
+        fields.extend(('evaluation_status', 'structure_score'))
+    if selections_for is not None:
+        fields.append('z_percentages')
     record_fields = ('id', 'region_id', 'input_path', 'seam_info_path') if flat_output else ()
     if flat_output:
         fields.extend((*record_fields, 'output_dir'))
-    for record in records:
-        destination = out / record['stack_id'] if flat_output else None
-        try:
-            decision = decision_for(record) if cfg.seam.enabled else None
-            row = process_record(record, decision, out, cfg, reference, z, selection_from,
-                                 destination=destination, layer_selector=layer_selector, custom_steps=custom_steps,
-                                 save_gradients=save_gradients, evaluation_options=evaluation_options)
-        except Exception as error:
-            traceback.print_exc()
-            row = dict(stack_id=record['stack_id'], patient=record['patient'], status='ERROR', error=str(error))
-            error_path = destination / 'error.json' if destination is not None else out / (record['stack_id'] + '_error.json')
-            dump_json(error_path, dict(error=str(error), traceback=traceback.format_exc()))
-        if destination is not None:
+    def save_row(record, row, destination):
+        if flat_output and destination is not None:
             row.update({name: record[name] for name in record_fields}, output_dir=str(destination))
-        rows.append(row)
-        with (out / 'summary.csv').open('w', newline='', encoding='utf-8') as stream:
+        with (out / 'summary.csv').open('a' if rows else 'w', newline='', encoding='utf-8') as stream:
             writer = csv.DictWriter(stream, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
-        gc.collect()
-    if evaluation_options is not None:
-        metrics = []
-        for row in rows:
-            if row.get('evaluation_metrics'):
-                with Path(row['evaluation_metrics']).open(newline='', encoding='utf-8') as stream:
-                    metrics.extend(csv.DictReader(stream))
-        if metrics:
-            with (out / 'evaluation_metrics.csv').open('w', newline='', encoding='utf-8') as stream:
-                writer = csv.DictWriter(stream, fieldnames=list(metrics[0]))
+            if not rows:
                 writer.writeheader()
-                writer.writerows(metrics)
-            from preprocess.core.litscan_preprocess_evaluation import summarize_rows
-            summaries = summarize_rows(metrics)
-            if summaries:
-                with (out / 'evaluation_summary.csv').open('w', newline='', encoding='utf-8') as stream:
-                    writer = csv.DictWriter(stream, fieldnames=list(summaries[0]))
-                    writer.writeheader()
-                    writer.writerows(summaries)
+            writer.writerow(row)
+        rows.append(row)
+
+    def failure_row(record, error, destination, selected_z=None):
+        traceback.print_exc()
+        row = dict(stack_id=record['stack_id'], patient=record['patient'], status='ERROR', error=str(error))
+        if selected_z is not None:
+            row['z'] = selected_z
+        error_path = destination / 'error.json' if destination is not None else out / (record['stack_id'] + '_error.json')
+        dump_json(error_path, dict(error=str(error), traceback=traceback.format_exc()))
+        return row
+
+    with ExitStack() as stack:
+        executor = stack.enter_context(ProcessPoolExecutor(max_workers=workers)) if workers > 1 and separate_layers else None
+        for record in records:
+            destination = destination_for(record) if destination_for is not None else (out / record['stack_id'] if flat_output else None)
+            try:
+                decision = decision_for(record) if cfg.seam.enabled else None
+                volume = StitchedVolume(record['input_path']) if selections_for is not None else None
+                selections = selections_for(volume) if selections_for is not None else [None]
+            except Exception as error:
+                row = failure_row(record, error, destination)
+                save_row(record, row, destination)
+                continue
+            pending = deque()
+
+            def finish_layer(future, selection, selected_z, layer_destination):
+                try:
+                    row = future.result()
+                except Exception as error:
+                    row = failure_row(record, error, layer_destination, selected_z)
+                if selection is not None and 'percentages' in selection:
+                    row['z_percentages'] = json.dumps(selection['percentages'])
+                save_row(record, row, layer_destination)
+
+            for selection in selections:
+                selected_z = selection['selected_z'] if selection is not None else z
+                layer_destination = destination
+                if separate_layers:
+                    base = destination if destination is not None else out / str(record['patient']) / record['stack_id']
+                    layer_destination = base / f'z{selected_z:04d}'
+                options = dict(destination=layer_destination, save_gradients=save_gradients,
+                               evaluation_options=evaluation_options, save_intermediate=save_intermediate,
+                               volume=volume, selection_details=selection,
+                               save_normalized_channels=save_normalized_channels, save_raw_channels=save_raw_channels)
+                if executor is None:
+                    future = Future()
+                    try:
+                        future.set_result(process_record(record, decision, out, cfg, reference, selected_z, selection_from,
+                                                         layer_selector=layer_selector, custom_steps=custom_steps, **options))
+                    except Exception as error:
+                        future.set_exception(error)
+                else:
+                    try:
+                        future = executor.submit(_process_parallel_layer, record, decision, out, cfg, reference,
+                                                 selected_z, selection_from, options)
+                    except Exception as error:
+                        future = Future()
+                        future.set_exception(error)
+                pending.append((future, selection, selected_z, layer_destination))
+                if len(pending) >= (workers if executor is not None else 1):
+                    finish_layer(*pending.popleft())
+            while pending:
+                finish_layer(*pending.popleft())
+            gc.collect()
     print('RESULTS:', out, flush=True)
     print('COMPLETE:', sum(row['status'] == 'COMPLETE' for row in rows),
           'WARNINGS:', sum(row['status'] == 'COMPLETE_WITH_WARNINGS' for row in rows),

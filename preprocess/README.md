@@ -143,10 +143,38 @@ python -m preprocess.demo_batch_stack --reference-z 50 73 80
 ```
 
 `--config` defaults to `D:/Exp/006Pathology/batch_stack_process_info.json`;
-`--output` defaults to this package's `result` directory. The JSON requires:
+`--output` is the output root (OutputPath) and defaults to this package's
+`result` directory. For example:
 
-- `input_root`: base directory for relative paths; a relative root is resolved
-	against the JSON directory. Absolute data and decision paths are normalized.
+```powershell
+python -m preprocess.demo_batch_stack --config batch_stack_process_info.json --output "D:/Pathology/results" --reference-z 50 73 80
+```
+
+To discover targets automatically, set `InputPath` to the input folder in the
+JSON and omit `process_stack_info`. Relative `InputPath` is resolved against
+the JSON's directory. The output root must not be equal to or inside
+`InputPath`. The batch recursively finds `mda_summary.json` without following
+directory links, and accepts only integer `Number of Positions` equal to 1 and
+`Number of Channels` equal to 2. Nonmatching summaries are skipped; invalid or
+unreadable summaries and traversal errors are reported in `plan.json` and
+cause a nonzero exit after the eligible targets have run. If there are no
+eligible targets, the batch stops before building the reference.
+
+Each eligible summary's directory is a target, including the input root itself.
+It is written to `OutputPath/run_<timestamp>/<relative directory>/`, preserving
+the input hierarchy. A reference located inside `InputPath` is also processed
+as a target if it matches. The relative path identifies a stack and its first
+component is used as the patient for evaluation aggregation; a root-level
+stack uses `__root__`. With seam correction enabled, targets use a sibling
+`decision.json`; missing files skip only that target's seam step. Malformed
+decisions are reported for the affected target. The shared reference still
+uses the explicitly configured `seam_info_path` when seam correction is enabled.
+
+The JSON fields are:
+
+- `input_root`: base directory for reference and legacy target paths; a relative
+	root is resolved against the JSON directory. When omitted in discovery mode,
+	`InputPath` is used. Absolute data and decision paths are normalized.
 - `base_params`: one object in an array, with integer `0` or `1` for
 	`stitch_seam_enable`, `subtract_background_enable`, `contour_gain_enable`
 	and `c1_haze_enable`. The optional `correction_method` is `contour` (default),
@@ -154,8 +182,49 @@ python -m preprocess.demo_batch_stack --reference-z 50 73 80
 	Set `e6_foreground_method` to `contour_rules` to use the alternate E6
 	foreground detector, or omit it for the default `original`.
 	These settings apply to both reference and targets.
+	`save_intermediate_visualizations` is an integer `0` or `1` (default `1`).
+	With `0`, the batch retains each target's raw C0/C1 TIFFs by default, pseudo-H&E TIFF,
+	JSON and CSV records, but omits intermediate stage TIFFs (except the optional
+	normalized pair below), gradients, summary PNGs and evaluation ROI PNGs.
+	New reference builds do not write stage images either;
+	existing cache artifacts are not deleted. Evaluation metrics remain available
+	and its temporary stage files are removed after use.
+	`save_normalized_channels` is an integer `0` or `1` (default `0`). Set it to
+	`1` with `save_intermediate_visualizations: 0` to also keep the exact C0/C1
+	inputs to pseudo-H&E for every target layer. These are full-resolution float32
+	BigTIFFs, for example `z0002_06_normalized_C0.tif` and `z0002_06_normalized_C1.tif`
+	with the default stage order. Find the paths under `stage_paths` in the layer's
+	`run.json`. The pair costs about eight bytes per pixel plus TIFF metadata, and
+	is already included without duplication when intermediate outputs are enabled.
+	`save_raw_channels` is an integer `0` or `1` (default `1`). Set it to `0` to
+	omit target raw C0/C1 TIFFs, independently of intermediate visualization.
+	Reference artifacts and existing outputs are unaffected. For only normalized
+	C0/C1 and pseudo-H&E TIFFs per target layer, use:
+
+	```json
+	"save_intermediate_visualizations": 0,
+	"save_normalized_channels": 1,
+	"save_raw_channels": 0
+	```
+
+	JSON and CSV records remain, as do optional evaluation reports and masks.
+	When raw channels are omitted, `stage_paths` has no `00_raw` entry.
+	`workers` is a positive integer (default `1`) controlling the maximum number
+	of target layers processed concurrently in separate processes. The command
+	line `--workers 2` overrides this value. Reference preparation and stack
+	selection remain sequential; the main process writes the batch summary in
+	selection order. Use a small value initially because each worker requires
+	memory and concurrent TIFF reads and writes can saturate storage.
+	`target_z_percentages` optionally selects target layers, for example
+	`[40, 45, 50, 55, 60]`. Its numbers must be distinct and between 0 and 100;
+	use `--no-all-z` to follow the JSON selection, which defaults to the center
+	layer if omitted. The command defaults to processing all Z layers. The
+	command-line option `--z-percent 40 45 50 55 60` overrides that default and
+	the JSON value for one run. This does not change the reference layers
+	specified by `--reference-z`.
 - `references_info`: an array containing exactly one shared reference record.
-- `process_stack_info`: a non-empty array of target records, processed in order.
+- `process_stack_info`: in legacy mode, a non-empty array of target records,
+	processed in order; it cannot be combined with `InputPath`.
 
 #### Ordered preprocessing and custom steps
 
@@ -231,15 +300,50 @@ mix of both. In JSON, write backslashes as `\\` (for example,
 unescaped backslash can cause a JSON error or be interpreted as an escape. The
 configuration file is not modified.
 
-Each target uses the center Z plane (`round(0.5 * (n_z - 1))`, zero-based)
-without evaluating candidate planes. The demo writes its stage TIFFs,
-`selection.json`, `run.json` and `summary.png` to
-`run_<timestamp>/{id}_{region_id}/`. The run root contains `plan.json` with the
-resolved reference and `summary.csv` with each target's paths and status.
-Invalid configuration or a failed reference stops the batch. A failed target
-gets `error.json`, the remaining targets still run, and the final exit code is 1.
+Each target percentage selects the zero-based Z index
+`round((n_z - 1) * percentage / 100)` without evaluating candidate planes;
+Python rounds exact half-way values to the nearest even integer. For example,
+0 and 100 select the first and last layers. Multiple percentages mapping to
+one Z are processed once; `selection.json` and `summary.csv` record all of its
+percentages. With `--no-all-z` and no Z selection in JSON, only the center
+layer is processed. Raw channel TIFFs preserve the pixel values but are
+saved as float32, not as the original uint16 or full Z stack.
 
-Before pseudo-H&E rendering, the JSON batch also saves
+When multiple percentages are requested, each distinct Z is saved under a
+`z0002/`-style subdirectory of its target directory, even if all percentages
+map to one layer. With just one percentage, or center-layer selection, outputs
+remain directly in the target directory. In legacy mode the target directory
+is `run_<timestamp>/{id}_{region_id}/`. The run root contains `plan.json` with
+the resolved reference and percentages and `summary.csv` with one row per
+processed layer. Invalid configuration or a failed reference stops the batch.
+A failed layer gets `error.json`; other layers and targets continue, and the
+final exit code is 1. Errors opening a stack or its decision are recorded at
+the target directory level.
+
+### Process every target Z layer
+
+```powershell
+python -m preprocess.demo_batch_stack --config "<batch.json>" --all-z
+```
+
+All target layers are processed by default. To use the JSON selection instead,
+pass `--no-all-z`; in that mode `"process_all_z": 1` selects all layers and
+must not be combined with `target_z_percentages`. The JSON switch accepts only
+integer `0` or `1` and defaults to `0`. The CLI options `--all-z`, `--no-all-z`
+and `--z-percent` are mutually exclusive. Reference selection (`--reference-z`)
+is unchanged.
+
+Every target layer is scheduled in ascending Z order using the existing
+per-layer pipeline; concurrent layers may finish in a different order. Outputs go into `z0000/`, `z0001/`, etc., even for a
+one-layer stack. `plan.json` records `target_z_mode: "all"`, each successful
+layer's `selection.json` records its actual index, and `summary.csv` has one
+row per attempted layer with the percentage column blank. Failed layers do
+not prevent later layers from running. Full stacks take more time and disk
+space; set `"save_intermediate_visualizations": 0` to reduce output volume
+while keeping raw channel and pseudo-H&E TIFFs. Add `"save_normalized_channels": 1`
+to also retain the normalized C0/C1 TIFFs for each layer.
+
+When intermediate visualization is enabled, before pseudo-H&E rendering the JSON batch also saves
 `z<Z>_gradient_C0.tif` and `z<Z>_gradient_C1.tif` for each target. These are
 float32 XY Sobel gradient magnitudes of the normalized channels, divided by
 eight and by the pixel size in micrometers; the units are normalized intensity
@@ -260,48 +364,48 @@ Enable reference-free evaluation for batch targets with:
 python -m preprocess.demo_batch_stack --config "<batch.json>" --reference-z 50 73 80 --evaluate
 ```
 
-The switch is off by default. It evaluates saved outputs without changing them
-and does not process reference layers. The batch `evaluation_metrics.csv`
-contains all per-ROI rows. Each target has `evaluation/metrics.csv`,
-`evaluation/report.json`, and `evaluation/roi_*.png` overlays. `run.json`
-records paths and `summary.csv` reports evaluation status. Errors or no
-evaluable edges are recorded as warnings; partially evaluable results are
-marked `partial` and individual rows contain a reason. The batch continues.
-`evaluation_summary.csv` reports the median and 10th/90th percentiles across
-patients: ROI values are first reduced to a stack median, then stacks to a
-patient median. Counts show how many patients, stacks and ROI values contributed.
+The switch is off by default. It reads raw C0/C1 and pseudo-H&E without
+changing them; when raw output is disabled, temporary raw TIFFs are removed after
+each layer is processed. Reference layers are not scored. The batch `summary.csv` has one
+`structure_score` (0-100) and `evaluation_status` per target Z layer. Each
+layer's `evaluation/report.json` records channel and ROI scores, valid coverage,
+exclusion reasons, parameters and raw scaling. ROI valid masks are saved in
+`evaluation/roi_*_valid.npz`; diagnostic `roi_*.png` images are saved only
+when intermediate visualizations are enabled. Errors and unevaluable layers
+are warnings; the batch continues and their score is blank.
 
-The automatic, unreviewed union-tissue mask is computed from the raw channels
-on a reduced geometry grid. Up to 12 regularly sampled 512-pixel ROIs are
-evaluated at original resolution. These are not exhaustive or necessarily
-representative, and ROI boundaries and invalid RGB neighborhoods are excluded.
-Rows compare raw to normalized, normalized to the actual render input (including
-clipping and C1 baseline), and render input to pseudo-H&E. The latter uses an
-approximate inverse of the actual Beer-Lambert coefficients; RGB 0/255 endpoints
-are excluded and rank-deficient or ill-conditioned inverses are unavailable.
-The changed-render-input percentage and RGB-endpoint percentage do not by
-themselves establish structural loss.
+An automatic, unreviewed union-tissue mask is computed from the raw channels.
+Up to 12 regularly sampled 512-pixel ROIs are evaluated at original resolution.
+The pseudo-H&E image is approximately inverted with its actual Beer-Lambert
+coefficients into two render-input channels. RGB 0/255 endpoints and their
+neighborhoods are excluded; singular or ill-conditioned matrices cannot be
+evaluated. The inversion cannot restore values lost to clipping or C1 baseline
+subtraction, and is affected by 8-bit quantization.
 
-Edge pixels are thinned Sobel magnitude above a fixed threshold after Gaussian
-smoothing. Raw intensities use each target's foreground 1st/99th percentiles;
-normalized and recovered components retain their own values. The default
-threshold `0.02` per micrometer, Gaussian sigma `1` micrometer, and matching
-tolerance of two pixels are experimental, not calibrated acceptance limits.
-Use `--evaluation-threshold`, `--evaluation-sigma-um`,
-`--evaluation-tolerance-um`, `--evaluation-roi-size`, and
-`--evaluation-max-rois` to change them. Parameters and raw scales are saved in
-the report. Do not compare results produced with different settings.
+Each raw channel is scaled linearly by its foreground 1st/99th percentiles
+without clipping. Both images are Gaussian-smoothed, then compared using their
+two-dimensional Sobel gradient vectors. The ROI score is 100 times the vector
+cosine similarity, clamped to 0-100. A channel score is the median of its valid
+ROI scores, and the layer score is the equal-weight mean of the two channels.
+If either channel has no valid ROI, the layer score is unavailable. Low raw
+gradient is unavailable; low recovered gradient with sufficient raw gradient
+scores zero. The result is invariant to positive overall gradient scaling, but
+penalizes spatial shifts and reversed gradient directions.
 
-The report includes edge retention and unmatched-output percentages, input to
-nearest-output distance median/P95 in micrometers within each ROI, edge counts
-and densities, valid coverage, aligned-window-outside and nonpositive fractions.
-Window-outside fractions indicate clipping only when normalization clipping is
-enabled. Missing denominators and insufficient valid ROIs are blank in CSV and
-`null` in JSON. Overlay colors are green for matched input edges, red for
-unmatched input edges, cyan for unmatched output edges, and darkened for excluded
-areas. Figures require review: removed noise can count as a missing edge.
-These metrics are not a diagnostic score or proof of agreement with real H&E;
-thresholds and ROI selection require validation against independent human review.
+Defaults are sigma `1` micrometer, gradient RMS minimum `0.001` per micrometer,
+and valid tissue coverage `0.8` with at least 64 valid pixels. These thresholds
+are experimental, not calibrated acceptance limits. Set them using
+`--evaluation-sigma-um`, `--evaluation-min-gradient`,
+`--evaluation-min-coverage`, `--evaluation-roi-size`, and
+`--evaluation-max-rois`. The former edge options `--evaluation-threshold` and
+`--evaluation-tolerance-um` are no longer supported.
+
+Use the same input, Z, ROI selection and settings for all schemes. Different
+HE outputs can exclude different saturated pixels or ROIs, so scores from
+independent runs are exploratory unless recomputed on their common valid masks;
+automatic common-mask rescoring is not provided. The score is not a measure of
+color or diagnostic quality, and raw noise may be counted as structure. Validate
+thresholds and rankings against independent human review before using them.
 
 ## Manual seam review
 
